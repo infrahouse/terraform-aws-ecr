@@ -20,6 +20,48 @@ OCI_MANIFEST = "application/vnd.oci.image.manifest.v1+json"
 OCI_CONFIG = "application/vnd.oci.image.config.v1+json"
 OCI_LAYER = "application/vnd.oci.image.layer.v1.tar+gzip"
 IN_TOTO = "application/vnd.in-toto+json"
+# A stalled Docker command must not keep a test from destroying what it made.
+DOCKER_TIMEOUT = 300
+BUILD_TIMEOUT = 900
+
+
+class Deadline:
+    """
+    The bound of a wait, by the monotonic clock. A wait reads, calls check() with what it read, and only then uses it,
+    so a result that comes after the bound doesn't count.
+
+    :param timeout: The bound, in seconds.
+    """
+
+    def __init__(self, timeout: float) -> None:
+        self._timeout = timeout
+        self._start = time.monotonic()
+
+    @property
+    def elapsed(self) -> float:
+        """
+        :return: The seconds since the wait began.
+        """
+        return time.monotonic() - self._start
+
+    def check(self, seen: str) -> None:
+        """
+        :param seen: What the last read showed.
+        :raise TimeoutError: if the bound has passed.
+        """
+        elapsed = self.elapsed
+        if elapsed >= self._timeout:
+            raise TimeoutError(
+                f"Not within {self._timeout} s. After {elapsed:.0f} s: {seen}"
+            )
+
+    def sleep(self, interval: float) -> None:
+        """
+        Sleep between two reads, but not past the bound.
+
+        :param interval: The seconds to sleep at most.
+        """
+        time.sleep(max(0.0, min(interval, self._timeout - self.elapsed)))
 
 
 def sha256(data: bytes) -> str:
@@ -216,7 +258,9 @@ def docker_available() -> bool:
     if shutil.which("docker") is None:
         return False
     return (
-        subprocess.run(["docker", "buildx", "version"], capture_output=True).returncode
+        subprocess.run(
+            ["docker", "buildx", "version"], capture_output=True, timeout=DOCKER_TIMEOUT
+        ).returncode
         == 0
     )
 
@@ -237,6 +281,7 @@ def docker_login(ecr: Any) -> None:
         ],
         input=password.encode(),
         check=True,
+        timeout=DOCKER_TIMEOUT,
     )
 
 
@@ -259,6 +304,7 @@ def buildx_push(builder: str, context: str, image: str) -> None:
             context,
         ],
         check=True,
+        timeout=BUILD_TIMEOUT,
     )
 
 
@@ -267,8 +313,14 @@ def wait_for_findings(
 ) -> None:
     """
     Wait until Inspector has an ACTIVE finding on each digest.
+
+    :param inspector: The Inspector client.
+    :param repository: The repository's name.
+    :param digests: The images' digests.
+    :param timeout: How long to wait, in seconds.
+    :raise TimeoutError: if an image has none in time.
     """
-    deadline = time.time() + timeout
+    deadline = Deadline(timeout)
     while True:
         found = set()
         for page in inspector.get_paginator("list_findings").paginate(
@@ -288,13 +340,10 @@ def wait_for_findings(
             len(digests) - len(missing),
             len(digests),
         )
+        deadline.check(f"images without Inspector findings: {sorted(missing)}")
         if not missing:
             return
-        if time.time() > deadline:
-            raise TimeoutError(
-                f"Inspector reported nothing on {sorted(missing)} within {timeout}s"
-            )
-        time.sleep(30)
+        deadline.sleep(30)
 
 
 def wait_for_pull_time(
