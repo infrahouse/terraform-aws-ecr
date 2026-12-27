@@ -495,8 +495,10 @@ def test_archive_and_restore(
             assert answer == (404, "MANIFEST_INACCESSIBLE"), reference
             failures = batch_get_failures(ecr, repository, image_id)
             assert failures == ["ImageInaccessible"], reference
+        # Docker's words depend on the host: ECR's own, or just "not found". A failed login has others.
         code, reason = docker_pull(f"{repository_url}:{ARCHIVED_TAG}")
-        assert code != 0 and "inaccessible state" in reason, (code, reason)
+        assert code != 0, reason
+        assert "inaccessible state" in reason or "not found" in reason, reason
         assert docker_pull(f"{repository_url}:{KEPT_TAG}")[0] == 0
 
         # 4. Inspector. The other image's findings show that it didn't close them for another reason.
