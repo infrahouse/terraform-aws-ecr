@@ -1,7 +1,9 @@
 output "repository_arn" {
-  value = module.ecr.repository_arn
+  description = "ARN of the test repository."
+  value       = module.ecr.repository_arn
 }
 
 output "repository_url" {
-  value = module.ecr.repository_url
+  description = "URL of the test repository, without a tag."
+  value       = module.ecr.repository_url
 }
