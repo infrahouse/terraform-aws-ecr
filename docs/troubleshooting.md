@@ -306,12 +306,49 @@ The rest are ACTIVE:
 - **To undo the archive instead**, restore what `archived_digests` lists, the index last, as
   [above](#restore-an-archived-image).
 
+### Go Back to 1.1.1 or Older
+
+The cleanup of 1.1.1 and older reads the manifest of every index, and ECR returns none for an index in the archive. So
+every run fails with `ECR didn't return these manifests` and `ImageInaccessible`, and deletes nothing. That doesn't end
+by itself: the lifecycle rule that empties the archive is gone too. If you only want no more archives, don't go back:
+set `enable_vulnerable_image_cleanup_archive_superseded = false`. To go back:
+
+1. Set that input to `false` and apply, so that no run archives another image.
+2. List the images that aren't ACTIVE. The indexes are those of a type with `image.index` or `manifest.list` in it:
+
+    ```bash
+    aws ecr describe-images --repository-name my-service --filter tagStatus=ANY,imageStatus=ANY --output text \
+      --query 'imageDetails[?imageStatus!=`ACTIVE`].[imageStatus,imageManifestMediaType,imageDigest,imageTags[0]]'
+    ```
+
+3. [Restore](#restore-an-archived-image) each index that you want to keep, and wait until it is ACTIVE. Older versions
+   don't protect a restored image: put its tag in `retain_tags`.
+4. Delete every other index, and then what it referenced:
+
+    ```bash
+    aws ecr batch-delete-image --repository-name my-service --image-ids imageDigest=sha256:<index>
+    ```
+
+    An archived manifest that is left doesn't fail those versions. It stays, and is billed, until someone deletes it.
+
+5. When no index is left in the list, change the module's version, and remove the inputs that it doesn't have.
+
+If you went back already and the runs fail, do steps 2 to 4, or upgrade again.
+
 ### The Alarm Fired: A Run Failed
 
 The function fails closed: when it can't read or judge, it fails before it deletes anything, and lambda-monitored's
 error alarm, `<function name>-errors-immediate`, emails `vulnerable_image_cleanup_alarm_emails`. The log has the
 exception and its message:
 
+- **`Task timed out after ... seconds`.** Lambda stopped the run: after 900 seconds with
+  `enable_vulnerable_image_cleanup_archive_superseded` on, after 300 without. The log has no exception then, and no
+  summary. If it has no `deleted` or `archived` line either, the run stopped before it acted, and so will the next one:
+  nothing is deleted until you change something. With the rule on, a run that has something to archive reads every
+  finding on the images in use or retained twice, 100 at a time and about 0.4 seconds for each 100, and waits 2 minutes
+  in between. By that arithmetic, not a measurement, 900 seconds are enough for roughly 90,000 findings on those images.
+  Every published version of a container image function counts as in use: delete the versions nobody needs. Take tags
+  that no longer matter out of `retain_tags`. Or turn the rule off: then the run doesn't read those findings.
 - **An AWS error, such as `AccessDeniedException` or `ThrottlingException`.** A call failed after botocore's retries
   (standard mode, 10 attempts). Throttling clears by itself; the next run tries again.
 - **`ImageNotFoundException`, or `ECR didn't return the images [...]`.** An image it read again was deleted during

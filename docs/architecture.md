@@ -132,8 +132,9 @@ All in `vulnerable_image_cleanup.tf`, each with `count`, so none of it exists wh
 - **The function**, through
   [terraform-aws-lambda-monitored](https://github.com/infrahouse/terraform-aws-lambda-monitored) 2.2.1:
   `<repo_name>-<hash>-vuln-cleanup` (the repository's name made safe for Lambda, cut to 40 characters, and 6
-  characters of its MD5), Python 3.12, a 300-second timeout and 256 MB. Its code is the `vulnerable_image_cleanup/`
-  directory, packaged where Terraform runs. lambda-monitored also creates an S3 bucket, through
+  characters of its MD5), Python 3.12, 256 MB and a timeout of 300 seconds, or 900 with
+  `enable_vulnerable_image_cleanup_archive_superseded`. Its code is the `vulnerable_image_cleanup/` directory, packaged
+  where Terraform runs. lambda-monitored also creates an S3 bucket, through
   [terraform-aws-s3-bucket](https://github.com/infrahouse/terraform-aws-s3-bucket), that holds the package; the log
   group, `/aws/lambda/<function name>`, kept 365 days; an SNS topic that emails
   `vulnerable_image_cleanup_alarm_emails`; an alarm on any error, and one on throttling.

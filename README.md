@@ -494,8 +494,7 @@ An archived image:
 - is deleted by the lifecycle policy after
   `vulnerable_image_cleanup_archive_retain_days` (default 90, the least
   ECR takes), **whoever archived it, and with a tag in `retain_tags`
-  too**. That rule exists only while the second rule is on. Turn it off,
-  and archived images stay until someone deletes them;
+  too**. That rule exists only while the second rule is on;
 - is billed for 90 days, also when it is deleted before.
 
 To turn the rules on, set them while the cleanup runs dry, and read both
@@ -505,6 +504,24 @@ has; and `would_delete`, which the first rule adds to. Turning the dry
 run off turns both on. When the first name only images you can do without
 for half an hour, and the second only images you can do without for good,
 set `vulnerable_image_cleanup_dry_run = false`.
+
+With the second rule on, a run reads every finding on the images in use
+or retained, and every published version of a container image function is
+in use. So the function may run for 900 seconds then, the most Lambda
+allows, and not 300.
+
+#### Turn the second rule off
+
+Set `enable_vulnerable_image_cleanup_archive_superseded = false`. The
+lifecycle rule for the archive goes with it, so archived images stay
+until someone deletes them. The cleanup runs on beside them.
+
+**Don't turn it off by going back to version 1.1.1 or older.** Their
+cleanup can't read an index in the archive: every run fails, and nothing
+is deleted, until no index is left there. Before you go back, turn the
+rule off, and restore or delete every archived index:
+[Troubleshooting](https://infrahouse.github.io/terraform-aws-ecr/troubleshooting/#go-back-to-111-or-older)
+has the commands.
 
 #### Restore an archived image
 

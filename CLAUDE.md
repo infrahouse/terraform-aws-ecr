@@ -154,6 +154,10 @@ The rules, which must stay right:
   the restored manifest (`Rules._unfinished_restores`), unless that index
   was restored after it. Archived once and ACTIVE without a later `lastActivatedAt`: its
   restore's age is unknown, so it stays `restored`.
+- Rule 2's reads of the deployed images' findings take the time: the
+  function's timeout is 900 s with it, 300 s without
+  (`local.cleanup_timeout`). 1.1.1 and older fail every run while an index
+  is in the archive: the docs say how to go back.
 - An `archived` line and the summary's count name only what ECR archived;
   the digests that were gone are `missing_digests`, and a unit gone
   altogether is `already_deleted`.

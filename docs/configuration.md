@@ -194,14 +194,19 @@ halfway. See [Architecture](architecture.md#the-two-opt-in-rules) for when an im
 
 To turn it on, set it while `vulnerable_image_cleanup_dry_run` is `true`, and read the `would_archive` lines, and the
 `would_delete` lines too: turning the dry run off turns both on. The plan
-replaces the lifecycle policy, which gets the rule below, and changes the function. Once the dry run is off, the plan
-gives the role `ecr:UpdateImageStorageClass` on this repository.
+replaces the lifecycle policy, which gets the rule below, and changes the function: its environment, and its timeout,
+from 300 to 900 seconds, as it reads every finding on the images in use or retained. The error alarm's window follows
+the timeout. Once the dry run is off, the plan gives the role `ecr:UpdateImageStorageClass` on this repository.
+
+To turn it off, set it to `false` again, and not by going back to an older version of the module: the cleanup of 1.1.1
+and older fails every run while an index is in the archive, and deletes nothing.
+[Go Back to 1.1.1 or Older](troubleshooting.md#go-back-to-111-or-older) says what to do first.
 
 **`vulnerable_image_cleanup_archive_retain_days`** is how long an image stays in the archive before the lifecycle policy
-deletes it: a whole number, at least 90, as ECR refuses fewer. The rule exists only while the one above is on. It
-selects every archived image in the repository, whoever archived it, and a tag in `retain_tags` doesn't hold it back.
-With the rule gone, archived images stay until someone deletes them. ECR bills an archived image for 90 days in any
-case.
+deletes it: a whole number from 90 to 2147483647, as ECR refuses any other. The rule exists only while the one above is
+on. It selects every archived image in the repository, whoever archived it, and a tag in `retain_tags` doesn't hold it
+back. With the rule gone, archived images stay until someone deletes them. ECR bills an archived image for 90 days in
+any case.
 
 **`vulnerable_image_cleanup_max_deletions`** caps the images a run deletes and archives, together: a whole number of at
 least 1. An index with the manifests it references counts as one image. The oldest go first, and the rest wait for the
