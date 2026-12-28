@@ -142,7 +142,7 @@ class ImagePair:
         :param digest: A platform image.
         :return: Every finding on it in the test's repository, whatever its status and severity.
         """
-        return [
+        findings = [
             finding
             for page in self._inspector.get_paginator("list_findings").paginate(
                 filterCriteria={
@@ -154,6 +154,12 @@ class ImagePair:
             )
             for finding in page["findings"]
         ]
+        # The cleanup tells by this id which image a finding is on when the resource has no details, which are optional.
+        for finding in findings:
+            assert [
+                (resource["type"], resource["id"]) for resource in finding["resources"]
+            ] == [("AWS_ECR_CONTAINER_IMAGE", f"{self._repository.arn}/{digest}")]
+        return findings
 
 
 class CleanupFunction:
