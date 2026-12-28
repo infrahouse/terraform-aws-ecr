@@ -479,8 +479,8 @@ retained, it archives no candidate in that run, and the summary's
 `not_superseded_because` says why: no image is in use or retained, the
 use of an ACTIVE image is unknown (also of one pushed during the run),
 Inspector hasn't scanned one or gives no vulnerability id for a finding
-on it, ECR doesn't list one of its manifests, or one is itself in the
-archive.
+on it, a finding doesn't name its image, ECR doesn't list one of its
+manifests, or one is itself in the archive.
 
 Inspector reports a new vulnerability image by image. A run in between,
 when a candidate has it and the image in use not yet, takes it for a

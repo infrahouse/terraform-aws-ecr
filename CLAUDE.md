@@ -119,6 +119,11 @@ The rules, which must stay right:
   vulnerability on it that no unit in use or retained has, by
   `vulnerabilityId` only (`Evidence.vulnerability_id_of`): a finding's
   title or ARN (`vulnerability_of`) is for the log, and never shows a fix.
+  For the comparison a finding is on the digest that its resource's
+  details give, which are optional, or else its id, the image's ARN
+  (`Evidence.digests_of`). One that names no image (`Evidence.unplaced`),
+  in any read, makes the comparison unknown. A candidate is vulnerable by
+  the details only (`images_of`), as in 1.1.1.
   The soak is
   part of "in use"; the finding has no clock of its own (review of PR
   32). Those units' findings are read by themselves (`DeployedFindings`:
@@ -140,11 +145,14 @@ The rules, which must stay right:
   references may belong to one pushed no earlier: never deleted. It is
   archived when the rule is on and only a stopped archive explains it
   (every such index ARCHIVED, neither in use nor retained, and the
-  manifest not restored since it was archived); otherwise kept. A
-  restore, even one left halfway, is never undone, nor by archiving an
-  ACTIVE index that shares the restored manifest
-  (`Rules._unfinished_restores`), unless that index was restored after
-  it. Archived once and ACTIVE without a later `lastActivatedAt`: its
+  manifest not restored since it was archived); otherwise kept. An index
+  that only the last look shows counts too, and any push time that a read
+  showed (`Rules._holders`), so the second plan has every possible holder
+  of the first; a manifest that the first would delete is then kept, not
+  archived instead (`Rules._may_finish`). A restore, even one left
+  halfway, is never undone, nor by archiving an ACTIVE index that shares
+  the restored manifest (`Rules._unfinished_restores`), unless that index
+  was restored after it. Archived once and ACTIVE without a later `lastActivatedAt`: its
   restore's age is unknown, so it stays `restored`.
 - An `archived` line and the summary's count name only what ECR archived;
   the digests that were gone are `missing_digests`, and a unit gone
@@ -209,7 +217,7 @@ The rules, which must stay right:
   for an index whose platform images were deployed and scanned already.
   What the reads show must only protect: with
   `plan(earlier=...)` a unit keeps every reason it had, is superseded
-  only if it was, and keeps the archived indexes that may hold it, so
+  only if it was, and keeps every archived index that may hold it, so
   every second-plan candidate is a first-plan one with the same action,
   and one round is enough. Dry runs read again too.
 - Fail closed: any API error, failed page or unreadable manifest raises

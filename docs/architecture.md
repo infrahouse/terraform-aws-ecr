@@ -210,7 +210,9 @@ Lambda in the repository's account and Region, taken from the repository's ARN.
     and leaves every manifest it references where it is. It is never deleted or archived itself. Nobody asked Inspector
     about it, so its use is unknown, unless ECS or Lambda runs it, and no rollback candidate is archived in that run.
     One that runs has the same effect, as its findings are unknown, but for a new index whose platform images were in
-    use and scanned already. The `recheck` line lists these images in `late`.
+    use and scanned already. If it is an index in the archive, it may hold a manifest that the run was about to delete
+    or archive: see [Archives and Restores That Stopped Halfway](#archives-and-restores-that-stopped-halfway). The
+    `recheck` line lists these images in `late`.
 5. **It acts.** In a dry run, it logs a `would_delete` or `would_archive` line per image and does neither. Otherwise it
    deletes or archives each image in order: the index alone first, then the manifests it referenced, level by level. A
    deletion leaves those that an index still in the repository references, an archive those that an ACTIVE index does.
@@ -370,10 +372,11 @@ The rule fails closed. No candidate is superseded in a run when no image is in u
 ACTIVE image is unknown, or when the findings of an image in use or retained aren't all known: Inspector has no
 coverage record of one of its platform images, its scan isn't `ACTIVE` with the reason `SUCCESSFUL`, a finding on it has
 no vulnerability id, its index references a manifest that ECR's list of images doesn't have, or it came into use during
-the run. Nor are they known when a manifest of it isn't ACTIVE, at first or at the last look, whatever Inspector's
-records still say: Inspector scans no image in the archive. The use of an image pushed during the run is unknown,
-unless ECS or Lambda runs it. And no candidate is superseded whose own index references a manifest that ECR doesn't
-list. The summary's `not_superseded_because` gives the first ten of these.
+the run. Nor are they known when a finding that Inspector returned names no image, neither in its resource's details nor
+by the image's ARN: it may be on any of them. Nor are they when a manifest of an image in use or retained isn't ACTIVE,
+at first or at the last look, whatever Inspector's records still say: Inspector scans no image in the archive. The use
+of an image pushed during the run is unknown, unless ECS or Lambda runs it. And no candidate is superseded whose own
+index references a manifest that ECR doesn't list. The summary's `not_superseded_because` gives the first ten of these.
 
 ### The Archive
 
@@ -400,15 +403,17 @@ earlier may hold it. What it does with a vulnerable one that nothing else protec
 
 - **An archive that stopped.** The manifest was never restored, or was before the index was archived. With
   `enable_vulnerable_image_cleanup_archive_superseded` on, the run finishes the archive of the image with the findings.
-  It reads the indexes' status again first, and leaves the manifest if one is on its way back. An attestation has no
-  findings, so it stays ACTIVE until [someone archives it](troubleshooting.md#an-archive-failed-part-way).
+  It reads the indexes' status again first, and leaves the manifest if one is on its way back. An index that only this
+  last look shows counts like the others. An attestation has no findings, so it stays ACTIVE until
+  [someone archives it](troubleshooting.md#an-archive-failed-part-way).
 - **A restore, going on or left.** The manifest was restored after an index that may hold it was archived, or such an
   index is `ACTIVATING`. The function keeps it, for as long as it takes, as `in_archived_index`.
 - **A restored manifest that an ACTIVE index shares.** Archiving that index's image would archive the manifest with it,
   and undo the restore. The function keeps the whole image as `in_archived_index`, unless the ACTIVE index was restored
   after the manifest: then the restore was its own.
-- **Anything else** is kept as `in_archived_index` too: the rule is off, or an index that may hold it is in use or
-  retained.
+- **Anything else** is kept as `in_archived_index` too: the rule is off, an index that may hold it is in use or
+  retained, or the run was about to delete the manifest when the last look first showed such an index. The run doesn't
+  archive that one instead: the next run judges it.
 
 Such a `kept` line names the indexes (`may_belong_to`, the likeliest first) and says what to do (`what_to_do`). The run
 doesn't fail.

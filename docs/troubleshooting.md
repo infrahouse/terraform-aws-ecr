@@ -210,6 +210,9 @@ With `enable_vulnerable_image_cleanup_archive_superseded` on, and the fix deploy
       deleted during the run.
     - `Inspector gives no vulnerability id for a finding on it`: that finding may be any vulnerability, also one of the
       candidate's. The rule waits until Inspector closes the finding or gives it an id.
+    - `Inspector doesn't say which image this finding is on`, after a finding's ARN: it may be on an image in use or
+      retained. The rule waits until Inspector closes the finding, or its resource names the image. Look it up with
+      `aws inspector2 list-findings --filter-criteria '{"findingArn":[{"comparison":"EQUALS","value":"<ARN>"}]}'`.
 - **Its `kept` line has another reason** beside `rollback_candidate`: `recent` for a week after its push, unless
   `enable_vulnerable_image_cleanup_min_age_newer_only` is on; `in_use` through the soak; `restored`; or
   [`in_archived_index`](#an-image-is-kept-as-in_archived_index).
