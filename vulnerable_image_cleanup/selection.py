@@ -353,6 +353,7 @@ class Image:
     :param status: ACTIVE, ARCHIVED or ACTIVATING; None if ECR didn't say.
     :param last_archived_at: When it was last archived, if ever.
     :param last_activated_at: When it was last restored from the archive, if ever.
+    :param first_pushed_at: The earliest push time any read of the run showed; ``pushed_at`` is the latest.
     """
 
     digest: str
@@ -364,6 +365,7 @@ class Image:
     status: Optional[str]
     last_archived_at: Optional[datetime] = None
     last_activated_at: Optional[datetime] = None
+    first_pushed_at: Optional[datetime] = None
 
     @classmethod
     def from_detail(cls, detail: Mapping[str, Any]) -> "Image":
@@ -381,6 +383,7 @@ class Image:
             status=detail.get("imageStatus"),
             last_archived_at=detail.get("lastArchivedAt"),
             last_activated_at=detail.get("lastActivatedAt"),
+            first_pushed_at=detail.get("imagePushedAt"),
         )
 
     @property
@@ -421,6 +424,8 @@ class Image:
             last_activated_at=self._later(
                 self.last_activated_at, later.last_activated_at
             ),
+            first_pushed_at=self.first_pushed_at
+            and min(self.first_pushed_at, later.pushed_at or self.first_pushed_at),
         )
 
     @staticmethod
@@ -638,6 +643,7 @@ class Evidence:
         are compared by; None among them for a finding without an id.
     :param all_vulnerability_ids: For each digest the job asked Inspector about by itself, the same of all its findings,
         whatever their severity and fix, suppressed ones included.
+    :param unplaced: The findings that name no image, by their ARN (:meth:`digests_of`): any image may have them.
     """
 
     vulnerabilities: Mapping[str, FrozenSet[str]]
@@ -650,6 +656,7 @@ class Evidence:
     all_vulnerability_ids: Mapping[str, FrozenSet[Optional[str]]] = field(
         default_factory=dict
     )
+    unplaced: FrozenSet[str] = frozenset()
 
     @classmethod
     def build(
@@ -670,6 +677,7 @@ class Evidence:
         vulnerabilities: Dict[str, Set[str]] = {}
         vulnerability_ids: Dict[str, Set[Optional[str]]] = {}
         finding_usage: Dict[str, List[Mapping[str, Any]]] = {}
+        unplaced: Set[str] = set()
         for finding in findings:
             if (
                 finding.get("status") != "ACTIVE"
@@ -680,10 +688,14 @@ class Evidence:
             vulnerability = cls.vulnerability_of(finding)
             for image in cls.images_of(finding, settings):
                 vulnerabilities.setdefault(image["imageHash"], set()).add(vulnerability)
-                vulnerability_ids.setdefault(image["imageHash"], set()).add(
+                finding_usage.setdefault(image["imageHash"], []).append(image)
+            digests = cls.digests_of(finding)
+            if digests is None:
+                unplaced.add(finding.get("findingArn", "a finding without an ARN"))
+            for digest in digests or ():
+                vulnerability_ids.setdefault(digest, set()).add(
                     cls.vulnerability_id_of(finding)
                 )
-                finding_usage.setdefault(image["imageHash"], []).append(image)
         records: Dict[str, List[Mapping[str, Any]]] = {}
         scans: Dict[str, List[Tuple[str, str]]] = {}
         for record in coverage:
@@ -714,6 +726,7 @@ class Evidence:
             vulnerability_ids={
                 digest: frozenset(ids) for digest, ids in vulnerability_ids.items()
             },
+            unplaced=frozenset(unplaced),
         )
 
     def scan_gap(self, digest: str) -> Optional[str]:
@@ -743,16 +756,21 @@ class Evidence:
         ) | self.all_vulnerability_ids.get(digest, frozenset())
 
     def with_all_vulnerability_ids(
-        self, vulnerability_ids: Mapping[str, FrozenSet[Optional[str]]]
+        self,
+        vulnerability_ids: Mapping[str, FrozenSet[Optional[str]]],
+        unplaced: FrozenSet[str] = frozenset(),
     ) -> "Evidence":
         """
         :param vulnerability_ids: For some digests, the ids a read of all their findings gave, None for one without.
+        :param unplaced: The findings of that read that name no image, by their ARN.
         :return: The evidence with them too. What one read shows counts though another misses it.
         """
         merged = dict(self.all_vulnerability_ids)
         for digest, ids in vulnerability_ids.items():
             merged[digest] = merged.get(digest, frozenset()) | ids
-        return replace(self, all_vulnerability_ids=merged)
+        return replace(
+            self, all_vulnerability_ids=merged, unplaced=self.unplaced | unplaced
+        )
 
     @staticmethod
     def images_of(
@@ -761,7 +779,8 @@ class Evidence:
         """
         :param finding: One ``findings`` item of ListFindings.
         :param settings: The job's settings.
-        :return: The ``awsEcrContainerImage`` details of this repository's images it is on.
+        :return: The ``awsEcrContainerImage`` details of this repository's images it is on. Without the details, which
+            are optional, it makes no image vulnerable.
         """
         images = []
         for resource in finding.get("resources") or ():
@@ -774,6 +793,28 @@ class Evidence:
             ):
                 images.append(image)
         return images
+
+    @staticmethod
+    def digests_of(finding: Mapping[str, Any]) -> Optional[FrozenSet[str]]:
+        """
+        Tell which images a finding is on, to compare images by. A resource's details are optional. Its id isn't, and is
+        the image's ARN.
+
+        :param finding: One ``findings`` item of an answer about container images only.
+        :return: The images' digests, whatever their repository, as a digest is the same image in each; None if neither
+            the details nor the id of one of them say which it is, or if the finding names none.
+        """
+        digests: Set[str] = set()
+        for resource in finding.get("resources") or ():
+            if resource.get("type") != "AWS_ECR_CONTAINER_IMAGE":
+                continue
+            details = (resource.get("details") or {}).get("awsEcrContainerImage") or {}
+            match = _IMAGE_ARN.match(resource.get("id") or "")
+            digest = details.get("imageHash") or (match and match["digest"])
+            if not digest:
+                return None
+            digests.add(digest)
+        return frozenset(digests) or None
 
     @staticmethod
     def vulnerability_id_of(finding: Mapping[str, Any]) -> Optional[str]:
@@ -1512,8 +1553,12 @@ class Baseline:
         deployed = False
         for verdict in verdicts:
             # Nothing can start from an image in the archive, and the job archives none whose use it doesn't know. But
-            # Inspector may give no in-use data for one, so what the rule archived would stop the rule.
-            if IN_USE_UNKNOWN in verdict.reasons and verdict.status == ACTIVE:
+            # Inspector may give no in-use data for one, so what the rule archived would stop the rule. One whose index
+            # alone was archived during the run may still run by the digest of a manifest.
+            if IN_USE_UNKNOWN in verdict.reasons and any(
+                repository.images[digest].status == ACTIVE
+                for digest in verdict.unit.members
+            ):
                 late = repository.late.intersection(verdict.unit.members)
                 unknown.append(
                     f"{verdict.unit.root}: its use is unknown"
@@ -1544,6 +1589,10 @@ class Baseline:
             unknown.append("no image is in use or retained")
         digests = sorted(set(digests))
         unknown.extend(filter(None, map(evidence.scan_gap, digests)))
+        unknown.extend(
+            f"{arn}: Inspector doesn't say which image this finding is on"
+            for arn in sorted(evidence.unplaced)
+        )
         vulnerabilities: Set[Optional[str]] = set()
         for digest in digests:
             vulnerabilities.update(evidence.ids_on(digest))
@@ -1629,7 +1678,7 @@ class Rules:
         superseded = bool(fixed) and self._may_supersede(verdict)
         root = self._repository.images[verdict.unit.root]
         if self._is_loose(root):
-            holders = self._holders_of_root(root)
+            holders = self._holders(root)
             if holders and not self._may_finish(root, holders):
                 reasons.add(IN_ARCHIVED_INDEX)
         else:
@@ -1682,16 +1731,17 @@ class Rules:
 
         :param image: An ACTIVE manifest that isn't an index.
         :return: The indexes that weren't ACTIVE when the run first saw them and may reference it, the one pushed
-            soonest after it first.
+            soonest after it first. Any push time that a read showed counts, for either: so a later read may add one,
+            and never takes one away.
         """
         found = [
             index
             for index in (
                 self._repository.images[digest] for digest in self._repository.unread
             )
-            if image.pushed_at is None
+            if image.first_pushed_at is None
             or index.pushed_at is None
-            or index.pushed_at >= image.pushed_at
+            or index.pushed_at >= image.first_pushed_at
         ]
         found.sort(
             key=lambda index: (
@@ -1701,20 +1751,6 @@ class Rules:
             )
         )
         return tuple(found)
-
-    def _holders_of_root(self, root: Image) -> Tuple[Image, ...]:
-        """
-        :param root: An ACTIVE manifest that no ACTIVE index references.
-        :return: The indexes that may reference it. Those of the first plan, if this is the second and that one had it:
-            they say whether it is archived or deleted, and a manifest or an index pushed again meanwhile must not
-            change that.
-        """
-        earlier = self._earlier.get(root.digest)
-        if earlier is None:
-            return self._holders(root)
-        return tuple(
-            self._repository.images[digest] for digest in earlier.may_belong_to
-        )
 
     @staticmethod
     def _is_restored_for(image: Image, index: Image) -> bool:
@@ -1739,8 +1775,12 @@ class Rules:
         :param holders: The indexes in the archive that may reference it.
         :return: True if an archive that stopped left it, and the job may archive it: the rule that archives is on, and
             whichever of the indexes holds it, the index is still in the archive, neither in use nor retained, and no
-            one restored the manifest since.
+            one restored the manifest since. The first plan must have found one of them too, if this is the second: one
+            that it would delete isn't archived instead.
         """
+        earlier = self._earlier.get(image.digest)
+        if earlier is not None and not earlier.may_belong_to:
+            return False
         return self._settings.archive_superseded and all(
             index.status == ARCHIVED
             and not self._is_restored_for(image, index)

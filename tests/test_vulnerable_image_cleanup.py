@@ -216,6 +216,8 @@ class Repo:
         self.functions: List[Tuple[Dict[str, Any], Optional[Dict[str, Any]]]] = []
         # What the later read of the findings of the images in use or retained shows.
         self.findings_on_reread: List[Dict[str, Any]] = []
+        # The image of each finding whose resource has no details, by the finding's ARN: Inspector still filters by it.
+        self.found_on: Dict[str, str] = {}
 
     # --- What ECS and Lambda run ---
 
@@ -871,8 +873,8 @@ class Repo:
         if pushed:
             pushed.stub_manifests(ecr_stub)
 
-    @staticmethod
     def stub_findings_of(
+        self,
         inspector_stub: Stubber,
         digests: Sequence[str],
         findings: Sequence[Dict[str, Any]],
@@ -884,6 +886,19 @@ class Repo:
         :param digests: The images.
         :param findings: Inspector's findings, on any image: the answer has those on the images asked for.
         """
+
+        def image_of(finding: Dict[str, Any]) -> str:
+            """
+            Tell which image Inspector has a finding for.
+
+            :param finding: The finding.
+            :return: The image's digest.
+            """
+            if finding["findingArn"] in self.found_on:
+                return self.found_on[finding["findingArn"]]
+            details = finding["resources"][0]["details"]
+            return details["awsEcrContainerImage"]["imageHash"]
+
         for start in range(0, len(digests), 10):
             chunk = list(digests[start : start + 10])
             inspector_stub.add_response(
@@ -892,10 +907,7 @@ class Repo:
                     "findings": [
                         finding
                         for finding in findings
-                        if finding["resources"][0]["details"]["awsEcrContainerImage"][
-                            "imageHash"
-                        ]
-                        in chunk
+                        if image_of(finding) in chunk
                         and finding["status"] in ("ACTIVE", "SUPPRESSED")
                     ]
                 },

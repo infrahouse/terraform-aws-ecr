@@ -9,7 +9,7 @@ test gave no answer for, such as an archive in a dry run or a BatchGetImage of a
 
 import json
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 from unittest import mock
 
 import pytest
@@ -20,6 +20,9 @@ from tests.test_vulnerable_image_cleanup import (
     OCI_INDEX,
     OCI_MANIFEST,
     OTHER_ACCOUNT,
+    REGION,
+    REGISTRY,
+    REPOSITORY,
     Repo,
     days_ago,
     deletes,
@@ -38,6 +41,8 @@ ARCHIVED_STATUSES = ["ARCHIVED", "ACTIVATING"]
 # Rule 2 with the lifecycle keeping three rollback candidates, and both rules.
 ARCHIVE = {"archive_superseded": True, "rollback_candidate_retain_count": 3}
 BOTH = dict(ARCHIVE, min_age_newer_only=True)
+# Rule 2, with room for a candidate behind a dozen images in use.
+MANY_KEPT = dict(ARCHIVE, rollback_candidate_retain_count=20)
 CVE = "CVE-2026-0001"
 OTHER_CVE = "CVE-2026-0002"
 
@@ -163,6 +168,25 @@ class ArchiveRepo(Repo):
         del self.findings[-1]["packageVulnerabilityDetails"]
         if not title:
             del self.findings[-1]["title"]
+
+    def without_details(
+        self, image_digest: str, resource: Mapping[str, Any], **kwargs: Any
+    ) -> str:
+        """
+        Add a finding whose resource has no details, which the API's model leaves optional.
+
+        :param image_digest: The image Inspector found it on.
+        :param resource: What the resource says instead of the image's ARN and type.
+        :param kwargs: More of :meth:`Repo.vulnerable`.
+        :return: The finding's ARN.
+        """
+        self.vulnerable(image_digest, **kwargs)
+        finding = self.findings[-1]
+        finding["findingArn"] += f"-without-details-{len(self.found_on)}"
+        self.found_on[finding["findingArn"]] = image_digest
+        del finding["resources"][0]["details"]
+        finding["resources"][0].update(resource)
+        return finding["findingArn"]
 
     @staticmethod
     def archives(made: Dict[str, str]) -> List[str]:
@@ -999,6 +1023,178 @@ def test_a_finding_without_an_id_on_the_image_in_use_supersedes_none(
     assert image["platform"] in why and "no vulnerability id" in why
 
 
+@pytest.mark.parametrize("read", ["repository", "first", "second"])
+@pytest.mark.parametrize(
+    "resource",
+    [{}, {"details": {}}],
+    ids=["no-details", "empty-details"],
+)
+def test_a_finding_without_details_counts_by_the_images_arn(
+    resource: Dict[str, Any], read: str
+) -> None:
+    """
+    A resource's details are optional. Its id is the image's ARN.
+
+    :param resource: What the resource says besides its id.
+    :param read: Which read shows it: the one of the ``repository``'s findings only, or the ``first`` (that one too) or
+        the ``second`` of those of the images in use.
+    """
+    repo = ArchiveRepo()
+    image = repo.running()
+    old = repo.candidate(findings=[CVE])
+    arn = repo.without_details(image["platform"], resource, vulnerability=CVE)
+    if read == "repository":
+        # The reads of the images in use leave it out, as they do the candidate's.
+        repo.found_on[arn] = old["platform"]
+    if read == "second":
+        repo.findings_on_reread = [repo.findings.pop()]
+    summary = repo.run(deployed=[image["platform"]], reread=read == "second", **ARCHIVE)
+    assert summary["not_superseded_because"] == []
+    assert summary["superseded"] == summary["archived"] == 0
+    assert summary["dropped_on_recheck"] == int(read == "second")
+
+
+@pytest.mark.parametrize(
+    "arn",
+    [
+        None,
+        f"arn:aws:ecr:{REGION}:{REGISTRY}:repository/other/{digest('elsewhere')}",
+        f"arn:aws:ecr:{REGION}:{OTHER_ACCOUNT}:repository/{REPOSITORY}/{digest('elsewhere')}",
+    ],
+    ids=["another-finding", "another-repository", "another-account"],
+)
+def test_a_finding_without_details_that_is_not_the_candidates_blocks_nothing(
+    arn: Optional[str],
+) -> None:
+    """
+    The image's ARN says which image it is on, so the comparison is known.
+
+    :param arn: The image's ARN in the finding, if it isn't that of the image in use.
+    """
+    repo = ArchiveRepo()
+    image = repo.running()
+    old = repo.candidate(findings=[CVE])
+    repo.without_details(
+        image["platform"],
+        {"id": arn} if arn else {},
+        vulnerability=CVE if arn else OTHER_CVE,
+    )
+    summary = repo.run(
+        deployed=[image["platform"]], archives=ArchiveRepo.archives(old), **ARCHIVE
+    )
+    assert summary["not_superseded_because"] == []
+    assert summary["archived"] == 1
+
+
+@pytest.mark.parametrize("read", ["first", "second"])
+@pytest.mark.parametrize("running", [1, 3, 12])
+@pytest.mark.parametrize(
+    "resource",
+    [
+        {"id": f"arn:aws:ecr:{REGION}:{REGISTRY}:repository/{REPOSITORY}"},
+        {"type": "AWS_EC2_INSTANCE", "id": "i-0123456789abcdef0"},
+    ],
+    ids=["no-digest", "no-image"],
+)
+def test_a_finding_that_names_no_image_supersedes_none(
+    resource: Dict[str, Any], running: int, read: str
+) -> None:
+    """
+    It may be on any image the read asked for.
+
+    :param resource: What the resource says.
+    :param running: How many images are in use: Inspector is asked about ten at a time.
+    :param read: Which read of their findings shows it.
+    """
+    repo = ArchiveRepo()
+    platforms = sorted(
+        repo.running(f"running-{number}")["platform"] for number in range(running)
+    )
+    repo.candidate(findings=[CVE])
+    arn = repo.without_details(platforms[-1], resource, vulnerability=CVE)
+    if read == "second":
+        repo.findings_on_reread = [repo.findings.pop()]
+    summary = repo.run(deployed=platforms, reread=read == "second", **MANY_KEPT)
+    assert summary["archived"] == 0
+    assert summary["dropped_on_recheck"] == int(read == "second")
+    (why,) = summary["not_superseded_because"]
+    assert why.startswith(arn)
+
+
+def test_a_finding_that_leaves_one_of_its_images_unnamed_supersedes_none() -> None:
+    """
+    The one it doesn't name may be the image in use.
+    """
+    repo = ArchiveRepo()
+    image = repo.running()
+    repo.candidate(findings=[CVE])
+    repository = f"arn:aws:ecr:{REGION}:{REGISTRY}:repository/{REPOSITORY}"
+    arn = repo.without_details(image["platform"], {"id": repository}, vulnerability=CVE)
+    repo.findings[-1]["resources"].insert(
+        0,
+        {
+            "type": "AWS_ECR_CONTAINER_IMAGE",
+            "id": f"{repository}/{digest('elsewhere')}",
+        },
+    )
+    summary = repo.run(deployed=[image["platform"]], reread=False, **ARCHIVE)
+    assert summary["candidates"] == 0
+    (why,) = summary["not_superseded_because"]
+    assert why.startswith(arn)
+
+
+def test_a_finding_that_names_no_image_in_the_repositorys_findings_supersedes_none() -> (
+    None
+):
+    """
+    Only the first read of the whole repository's findings shows it. The images in use may have it.
+    """
+    repo = ArchiveRepo()
+    image = repo.running()
+    old = repo.candidate(findings=[CVE])
+    arn = repo.without_details(old["platform"], {"id": "arn:aws:ecr:somewhere"})
+    summary = repo.run(deployed=[image["platform"]], reread=False, **ARCHIVE)
+    assert summary["candidates"] == 0
+    (why,) = summary["not_superseded_because"]
+    assert why.startswith(arn)
+
+
+def test_several_images_in_use_without_a_finding_are_known() -> None:
+    """
+    An answer without findings is one.
+    """
+    repo = ArchiveRepo()
+    platforms = sorted(
+        repo.running(f"running-{number}")["platform"] for number in range(12)
+    )
+    old = repo.candidate(findings=[CVE])
+    summary = repo.run(
+        deployed=platforms, archives=ArchiveRepo.archives(old), **MANY_KEPT
+    )
+    assert summary["not_superseded_because"] == []
+    assert summary["archived"] == 1
+
+
+@pytest.mark.parametrize("rules", [{}, ARCHIVE], ids=["rules-off", "rule-2-on"])
+def test_a_finding_without_details_makes_no_image_vulnerable(
+    rules: Dict[str, Any],
+) -> None:
+    """
+    As in 1.1.1: the job deletes and archives by findings with the image's details only.
+
+    :param rules: The rules that are on.
+    """
+    repo = ArchiveRepo()
+    image = repo.running()
+    old = vulnerable_index(repo, "old", tags=["abc"], pushed=20)
+    repo.findings.clear()
+    repo.without_details(old["platform"], {})
+    summary = repo.run(
+        deployed=[image["platform"]] if rules else [], reread=False, **rules
+    )
+    assert summary["vulnerable"] == summary["candidates"] == 0
+
+
 def test_a_finding_without_an_id_only_the_second_read_shows_supersedes_none() -> None:
     """
     What either read of the findings of the images in use shows counts.
@@ -1397,6 +1593,40 @@ def test_an_image_pushed_during_the_run_supersedes_none(
     assert line["late"] == [late]
 
 
+def test_a_platform_image_only_the_last_look_shows_counts_beside_its_archived_index() -> (
+    None
+):
+    """
+    Someone archives the index during the run. Its platform image, which the first read missed, is still ACTIVE, and may
+    run in another account.
+    """
+    repo, later = ArchiveRepo(), ArchiveRepo()
+    image = repo.running()
+    old = repo.candidate()
+    other = repo.index("other", tags=["a"], pushed=30)
+    (missed,) = [
+        detail for detail in repo.details if detail["imageDigest"] == other["platform"]
+    ]
+    repo.details.remove(missed)
+    later.details.append(missed)
+    summary = repo.run(
+        deployed=[image["platform"]],
+        recheck=[old["platform"]],
+        last_look={
+            other["index"]: {
+                "imageStatus": "ARCHIVED",
+                "lastArchivedAt": days_ago(0),
+            }
+        },
+        pushed_meanwhile=later,
+        **ARCHIVE,
+    )
+    assert summary["archived"] == 0
+    assert summary["dropped_on_recheck"] == 1
+    (why,) = summary["not_superseded_because"]
+    assert why.startswith(other["index"])
+
+
 @pytest.mark.parametrize("action", ["archive", "delete"])
 def test_a_platform_image_an_index_pushed_during_the_run_shares_stays(
     action: str, caplog: pytest.LogCaptureFixture
@@ -1482,6 +1712,171 @@ def test_an_index_pushed_during_the_run_over_a_scanned_image_blocks_nothing() ->
     assert summary["archived"] == 1
 
 
+@pytest.mark.parametrize(
+    "late_status, archived, restored, why, goes",
+    [
+        ("ARCHIVED", 20, None, None, True),
+        ("ACTIVATING", 20, None, None, False),
+        ("ACTIVATING", 20, 10, None, False),
+        ("ARCHIVED", 20, 10, None, False),
+        ("ARCHIVED", 5, 10, None, True),
+        ("ARCHIVED", None, None, None, False),
+        ("ARCHIVED", 20, None, "retained", False),
+        ("ARCHIVED", 20, None, "running", False),
+    ],
+)
+def test_a_halfway_archive_is_not_finished_for_an_index_only_the_last_look_shows(
+    late_status: str,
+    archived: Optional[float],
+    restored: Optional[float],
+    why: Optional[str],
+    goes: bool,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """
+    The manifest may be that index's as well as the one's that the first read showed, so the same conditions hold for
+    both.
+
+    :param late_status: The index's status.
+    :param archived: When it was archived, in days before now; None if ECR doesn't say.
+    :param restored: When someone restored the manifest, in days before now; None if no one did.
+    :param why: Why the index counts as deployed, if it does.
+    :param goes: Whether the run archives the manifest.
+    :param caplog: The run's log.
+    """
+    repo, later = ArchiveRepo(), ArchiveRepo()
+    repo.cluster()
+    left = repo.halfway(pushed=60, archived=1, activated=restored)
+    late = later.manifest(
+        "late",
+        tags=["pinned"],
+        pushed=50,
+        media_type=OCI_INDEX,
+        status=late_status,
+    )
+    if archived is not None:
+        later.update(late, lastArchivedAt=days_ago(archived))
+    if why == "running":
+        repo.task(None, late, on_recheck=True)
+    with caplog.at_level("INFO"):
+        summary = repo.run(
+            archives=[left["platform"]] if goes else [],
+            recheck=[left["platform"]],
+            pushed_meanwhile=later,
+            retain_tags=frozenset({"pinned"} if why == "retained" else ()),
+            **ARCHIVE,
+        )
+    assert summary["archived"] == int(goes)
+    assert summary["deleted"] == 0
+    if goes:
+        (line,) = ArchiveRepo.lines_of(caplog, "archived")
+    else:
+        line = ArchiveRepo.kept_line(caplog, left["platform"])
+        assert line["reasons"] == ["in_archived_index"]
+        assert line["what_to_do"]
+    assert line["may_belong_to"] == [left["index"], late]
+
+
+@pytest.mark.parametrize("late_status", ARCHIVED_STATUSES)
+@pytest.mark.parametrize("rule_2", [False, True], ids=["rule-2-off", "rule-2-on"])
+def test_a_deletion_waits_when_the_last_look_shows_an_index_that_may_hold_the_image(
+    rule_2: bool, late_status: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """
+    It isn't deleted, nor archived instead: the next run judges it with the index from the start.
+
+    :param rule_2: Whether the rule that archives is on.
+    :param late_status: The index's status.
+    :param caplog: The run's log.
+    """
+    repo, later = ArchiveRepo(), ArchiveRepo()
+    single = repo.manifest("single", tags=["v1"], pushed=40)
+    repo.vulnerable(single)
+    repo.unused(single)
+    late = later.manifest(
+        "late", tags=["a"], pushed=30, media_type=OCI_INDEX, status=late_status
+    )
+    later.update(late, lastArchivedAt=days_ago(5))
+    with caplog.at_level("INFO"):
+        summary = repo.run(
+            recheck=[single],
+            pushed_meanwhile=later,
+            **(ARCHIVE if rule_2 else {}),
+        )
+    assert summary["candidates"] == 0
+    assert summary["dropped_on_recheck"] == 1
+    line = ArchiveRepo.kept_line(caplog, single)
+    assert line["reasons"] == ["in_archived_index"]
+    assert line["may_belong_to"] == [late]
+
+
+@pytest.mark.parametrize(
+    "late_status, archived, goes",
+    [("ACTIVATING", 5, False), ("ARCHIVED", 20, False), ("ARCHIVED", 5, True)],
+)
+def test_an_archive_undoes_no_restore_for_an_index_only_the_last_look_shows(
+    late_status: str, archived: float, goes: bool
+) -> None:
+    """
+    Someone restored the platform image that the candidate shares with that index, 10 days ago.
+
+    :param late_status: The index's status.
+    :param archived: When it was archived, in days before now.
+    :param goes: Whether the run archives the candidate: when the index was archived after that restore.
+    """
+    repo, later = ArchiveRepo(), ArchiveRepo()
+    image = repo.running()
+    old = repo.candidate(pushed=60)
+    repo.update(
+        old["platform"], lastArchivedAt=days_ago(25), lastActivatedAt=days_ago(10)
+    )
+    late = later.manifest(
+        "late", tags=["a"], pushed=50, media_type=OCI_INDEX, status=late_status
+    )
+    later.update(late, lastArchivedAt=days_ago(archived))
+    summary = repo.run(
+        archives=ArchiveRepo.archives(old) if goes else [],
+        deployed=[image["platform"]],
+        recheck=[old["platform"]],
+        pushed_meanwhile=later,
+        **ARCHIVE,
+    )
+    assert summary["archived"] == int(goes)
+    assert summary["dropped_on_recheck"] == int(not goes)
+
+
+@pytest.mark.parametrize("shared", [False, True], ids=["halfway", "shared"])
+def test_manifests_pushed_again_during_a_restore_are_not_archived(shared: bool) -> None:
+    """
+    By their new push times the index on its way back can't hold them. By the first it may.
+
+    :param shared: Whether an ACTIVE index, to be archived, references them too.
+    """
+    repo = ArchiveRepo()
+    if shared:
+        image = repo.running()
+        old = repo.candidate(pushed=60)
+        index = repo.manifest(
+            "archived", tags=["a"], pushed=50, media_type=OCI_INDEX, status="ARCHIVED"
+        )
+        repo.update(index, lastArchivedAt=days_ago(5))
+    else:
+        old = repo.halfway(pushed=60)
+        index = old["index"]
+    summary = repo.run(
+        deployed=[image["platform"]] if shared else [],
+        recheck=[old["platform"]],
+        last_look={
+            old["platform"]: {"imagePushedAt": days_ago(40)},
+            old["attestation"]: {"imagePushedAt": days_ago(40)},
+            index: {"imageStatus": "ACTIVATING"},
+        },
+        **ARCHIVE,
+    )
+    assert summary["archived"] == summary["deleted"] == 0
+    assert summary["dropped_on_recheck"] == 1
+
+
 @pytest.mark.parametrize("rule_2", [False, True], ids=["rule-2-off", "rule-2-on"])
 def test_a_manifest_an_index_pushed_during_the_run_references_is_kept(
     rule_2: bool,
@@ -1554,7 +1949,7 @@ def test_a_push_during_the_run_does_not_change_what_happens_to_an_image(
 ) -> None:
     """
     ECR takes an index after its manifests. So by the new push times another index may hold the manifest, or none: an
-    image to delete would be archived, or one to archive deleted.
+    image to archive would be deleted, or one to delete archived. The first is archived all the same, the second kept.
 
     :param again: What was pushed again: the ``manifest``, or the archived ``index``.
     """
@@ -1571,12 +1966,12 @@ def test_a_push_during_the_run_does_not_change_what_happens_to_an_image(
     changed = single if again == "manifest" else archived
     summary = repo.run(
         archives=[single] if again == "manifest" else [],
-        deletions=[[single]] if again == "index" else [],
         recheck=[single],
         last_look={changed: {"imagePushedAt": days_ago(10)}},
         **ARCHIVE,
     )
-    assert summary["dropped_on_recheck"] == 0
+    assert summary["deleted"] == 0
+    assert summary["dropped_on_recheck"] == int(again == "index")
 
 
 @pytest.mark.parametrize("older_has", ["the-same-finding", "a-fixed-finding"])
