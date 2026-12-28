@@ -4,6 +4,7 @@ from os import path as osp, remove
 from shutil import rmtree
 from textwrap import dedent
 
+import pytest
 from infrahouse_core.logging import setup_logging
 
 DEFAULT_PROGRESS_INTERVAL = 10
@@ -16,6 +17,8 @@ CLEANUP_SOURCE_DIR = osp.join(
     osp.dirname(osp.dirname(osp.abspath(__file__))), "vulnerable_image_cleanup"
 )
 sys.path.insert(0, CLEANUP_SOURCE_DIR)
+# pytest shows what a failed assert compared in test modules only. This one has a test's asserts, but not its name.
+pytest.register_assert_rewrite("tests.archive_behaviour")
 
 setup_logging(LOG, debug=True)
 
