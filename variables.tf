@@ -183,8 +183,9 @@ variable "vulnerable_image_cleanup_enabled" {
 
 variable "vulnerable_image_cleanup_dry_run" {
   description = <<-EOT
-    The cleanup only logs what it would delete, and its role has no ecr:BatchDeleteImage. Set to false to
-    delete: a deletion can't be undone.
+    The cleanup only logs what it would delete or archive, and its role has neither ecr:BatchDeleteImage nor
+    ecr:UpdateImageStorageClass. Set to false to delete, and with vulnerable_image_cleanup_archive_superseded, to
+    archive: a deletion can't be undone.
   EOT
   type        = bool
   default     = true
@@ -239,7 +240,9 @@ variable "vulnerable_image_cleanup_min_severity" {
 
 variable "vulnerable_image_cleanup_min_age_days" {
   description = <<-EOT
-    An image pushed within this many days is protected, so an image waiting for its pin isn't deleted.
+    An image pushed within this many days is protected, so an image waiting for its pin isn't deleted. So is one
+    restored from ECR's archive within this many days: its push time doesn't change.
+    vulnerable_image_cleanup_min_age_newer_only shortens the first, not the second.
   EOT
   type        = number
   default     = 7
@@ -251,6 +254,18 @@ variable "vulnerable_image_cleanup_min_age_days" {
       vulnerable_image_cleanup_min_age_days must be at least 1. Got: ${var.vulnerable_image_cleanup_min_age_days}
     EOT
   }
+}
+
+variable "vulnerable_image_cleanup_min_age_newer_only" {
+  description = <<-EOT
+    The least age protects only an image pushed after the newest image that is in use or retained. An older one
+    was passed over: it is protected for one day from its push, as ECR can take a day to show a first pull.
+    Every other protection stays. With no image in use or retained, the least age protects as if this were false.
+    Off by default.
+  EOT
+  type        = bool
+  default     = false
+  nullable    = false
 }
 
 variable "vulnerable_image_cleanup_soak_days" {
@@ -288,10 +303,61 @@ variable "vulnerable_image_cleanup_protect_rollback_candidates" {
   nullable    = false
 }
 
+variable "vulnerable_image_cleanup_archive_superseded" {
+  description = <<-EOT
+    Archives a rollback candidate once its fix is deployed: when it has a finding, at or above
+    vulnerable_image_cleanup_min_severity with a fix available, that no image in use or retained has. The image
+    a deployment replaced is in use through its soak, and so are its findings; a finding counts once Inspector
+    has reported it for the soak. When the use or the findings of an image that may count aren't known, no
+    candidate is archived in that run: the summary's not_superseded_because says why.
+    An archived image can't be pulled until it is restored, in 18 to 25 minutes, and Inspector closes its
+    findings. Turned on, the lifecycle policy deletes every image in the archive after
+    vulnerable_image_cleanup_archive_retain_days, whoever archived it, retained tag or not.
+    Only the candidates the lifecycle policy keeps are archived (rollback_candidate_retain_count,
+    rollback_candidate_retain_days); a vulnerable image that nothing protects is deleted, as before.
+    A dry run logs what it would archive. Needs vulnerable_image_cleanup_enabled; off by default.
+  EOT
+  type        = bool
+  default     = false
+  nullable    = false
+
+  validation {
+    condition = (
+      var.vulnerable_image_cleanup_archive_superseded ? var.vulnerable_image_cleanup_protect_rollback_candidates : true
+    )
+    error_message = <<-EOT
+      vulnerable_image_cleanup_archive_superseded archives the rollback candidates the cleanup protects. With
+      vulnerable_image_cleanup_protect_rollback_candidates false, it deletes them instead: set only one of the two.
+    EOT
+  }
+}
+
+variable "vulnerable_image_cleanup_archive_retain_days" {
+  description = <<-EOT
+    With vulnerable_image_cleanup_archive_superseded, the lifecycle policy deletes an image this many days after
+    it was archived. At least 90, the least ECR takes; ECR bills an archived image for 90 days in any case.
+  EOT
+  type        = number
+  default     = 90
+  nullable    = false
+
+  validation {
+    condition = (
+      var.vulnerable_image_cleanup_archive_retain_days >= 90
+      && floor(var.vulnerable_image_cleanup_archive_retain_days) == var.vulnerable_image_cleanup_archive_retain_days
+    )
+    error_message = <<-EOT
+      vulnerable_image_cleanup_archive_retain_days must be a whole number, at least 90: ECR refuses a lifecycle rule
+      that deletes an image sooner. Got: ${var.vulnerable_image_cleanup_archive_retain_days}
+    EOT
+  }
+}
+
 variable "vulnerable_image_cleanup_max_deletions" {
   description = <<-EOT
-    The most images the cleanup deletes in a run. An image index with the manifests it references counts as
-    one image. The oldest go first; the rest wait for the next run.
+    The most images the cleanup deletes and archives in a run: an archived image counts like a deleted one. An
+    image index with the manifests it references counts as one image. The oldest go first; the rest wait for the
+    next run.
   EOT
   type        = number
   default     = 10

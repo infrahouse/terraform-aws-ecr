@@ -1,6 +1,31 @@
 locals {
   # The retained tags' rules take the first priorities; every other rule follows them, in its usual order.
   retained_rules = length(var.retain_tags)
+
+  # Deletes an image after its days in the archive. It is written as JSON, as aws_ecr_lifecycle_policy_document can
+  # write it only from AWS provider 6.29.0, and this module takes 6.0. The rules above it select ACTIVE images only, so
+  # none of them, a retained tag's included, holds an archived image back from this one.
+  archive_rule = {
+    rulePriority = local.retained_rules + 7
+    description  = "Delete images ${var.vulnerable_image_cleanup_archive_retain_days} days after they were archived."
+    selection = {
+      tagStatus    = "any"
+      storageClass = "archive"
+      countType    = "sinceImageTransitioned"
+      countUnit    = "days"
+      countNumber  = var.vulnerable_image_cleanup_archive_retain_days
+    }
+    action = {
+      type = "expire"
+    }
+  }
+  # With nothing to archive, the document's own JSON, untouched.
+  lifecycle_policy = local.archive_superseded ? jsonencode({
+    rules = concat(
+      [for rule in jsondecode(data.aws_ecr_lifecycle_policy_document.repo.json).rules : rule],
+      [local.archive_rule]
+    )
+  }) : data.aws_ecr_lifecycle_policy_document.repo.json
 }
 
 data "aws_ecr_lifecycle_policy_document" "repo" {
@@ -110,7 +135,7 @@ data "aws_ecr_lifecycle_policy_document" "repo" {
 
 resource "aws_ecr_lifecycle_policy" "repo" {
   repository = aws_ecr_repository.repo.name
-  policy     = data.aws_ecr_lifecycle_policy_document.repo.json
+  policy     = local.lifecycle_policy
 
   lifecycle {
     precondition {

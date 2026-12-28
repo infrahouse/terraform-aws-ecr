@@ -1,9 +1,12 @@
 # The vulnerable image cleanup: a scheduled Lambda that deletes the images Inspector reports vulnerable and that
-# nothing protects. Off by default; with vulnerable_image_cleanup_enabled false, nothing here is created.
+# nothing protects, and if asked, archives the rollback candidates whose fix is deployed. Off by default; with
+# vulnerable_image_cleanup_enabled false, nothing here is created.
 # The rules live in vulnerable_image_cleanup/selection.py.
 
 locals {
   cleanup_enabled = var.vulnerable_image_cleanup_enabled
+  # With the cleanup off, nothing is archived, so the lifecycle policy (policy.tf) gets no rule for the archive either.
+  archive_superseded = local.cleanup_enabled && var.vulnerable_image_cleanup_archive_superseded
   # Lambda function names allow letters, digits, "-" and "_"; ECR repository names may also hold "/" and ".". The hash
   # keeps two repositories whose names sanitize alike apart. At most 40 + 1 + 6 + 13 = 60 of the 64 characters.
   cleanup_function_name = join("-", [
@@ -41,6 +44,15 @@ data "aws_iam_policy_document" "vulnerable_image_cleanup" {
     content {
       sid       = "DeleteImages"
       actions   = ["ecr:BatchDeleteImage"]
+      resources = [aws_ecr_repository.repo.arn]
+    }
+  }
+  # Archiving takes the one action that restores too: no condition key tells them apart. A dry run doesn't get it.
+  dynamic "statement" {
+    for_each = local.archive_superseded && !var.vulnerable_image_cleanup_dry_run ? [1] : []
+    content {
+      sid       = "ArchiveImages"
+      actions   = ["ecr:UpdateImageStorageClass"]
       resources = [aws_ecr_repository.repo.arn]
     }
   }
@@ -142,7 +154,7 @@ module "vulnerable_image_cleanup" {
   alarm_emails               = var.vulnerable_image_cleanup_alarm_emails
   additional_iam_policy_arns = [aws_iam_policy.vulnerable_image_cleanup[0].arn]
 
-  environment_variables = {
+  environment_variables = merge({
     REPOSITORY_NAME                 = aws_ecr_repository.repo.name
     REGISTRY_ID                     = aws_ecr_repository.repo.registry_id
     REPOSITORY_REGION               = local.repository_region
@@ -157,7 +169,11 @@ module "vulnerable_image_cleanup" {
     ROLLBACK_CANDIDATE_TAG_PREFIX   = var.rollback_candidate_tag_prefix
     ROLLBACK_CANDIDATE_RETAIN_COUNT = jsonencode(var.rollback_candidate_retain_count)
     ROLLBACK_CANDIDATE_RETAIN_DAYS  = jsonencode(var.rollback_candidate_retain_days)
-  }
+    },
+    # Each only when it is on: a caller that turns on neither sees no change to its function's environment.
+    var.vulnerable_image_cleanup_min_age_newer_only ? { MIN_AGE_NEWER_ONLY = "true" } : {},
+    local.archive_superseded ? { ARCHIVE_SUPERSEDED = "true" } : {},
+  )
 
   tags = local.cleanup_tags
 }
