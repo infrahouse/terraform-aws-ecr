@@ -329,8 +329,8 @@ request ID.
     ```
 
     The line's `read_again` has the platform images of the candidates, and `dropped` the candidates that the run then
-    kept, by their index. A digest that isn't in the answer was deleted, and nothing brings it back. If only the index is
-    gone, its manifests are images of their own now. If the index is `ARCHIVED` and a manifest is ACTIVE, the archive
+    kept, by their index. A digest that isn't in the answer was deleted, and nothing brings it back. If only the index
+    is gone, its manifests are images of their own now. If the index is `ARCHIVED` and a manifest is ACTIVE, the archive
     stopped halfway: [An Archive Failed Part Way](#an-archive-failed-part-way) says what to do.
 
 The next run reads the repository afresh and judges what is left. It may get further, or stop at another point, so look
