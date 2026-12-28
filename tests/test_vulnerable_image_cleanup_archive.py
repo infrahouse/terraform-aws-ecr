@@ -2195,6 +2195,12 @@ def test_a_run_stopped_between_two_writes_has_logged_its_reads_again(
         """
 
         def stopped(*args: Any) -> None:
+            """
+            Make the call, and stop before the run learns that it went through.
+
+            :param args: What the run calls ``write`` with, passed on as it is.
+            :raise Stopped: always, after the call.
+            """
             write(*args)
             raise Stopped
 
