@@ -76,7 +76,7 @@ with a role of this account looks like this account to the policies: put the tag
 ```hcl
 module "ecr" {
   source  = "registry.infrahouse.com/infrahouse/ecr/aws"
-  version = "1.1.1"
+  version = "1.2.0"
 
   repo_name    = "my-service"
   environment  = "production"
