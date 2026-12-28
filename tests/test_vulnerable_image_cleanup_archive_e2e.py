@@ -6,13 +6,15 @@ candidate, "deployed-at-1", is built from an old Debian base, so Inspector repor
 in it. "pinned", which is retained and stands in for the deployed fix, is built from a newer one, without them.
 
 1. The lifecycle policy that ECR holds ends with the rule for the archive.
-2. The function as the module deploys it keeps both images: they are new.
+2. The function as the module deploys it keeps both images, though the retained one supersedes the candidate: they are
+   new.
 3. The function a week later archives the candidate's index, platform image and attestation. The retained image isn't
    touched.
 4. Inspector closes the candidate's findings.
 5. The next run completes beside the archived image, keeps it, and touches nothing.
 
-For step 3 the test sets the function's least age and soak to 0: the module won't take less than a day. Every wait has a
+Before step 2 the test reads both images' findings by itself, and waits until the candidate has one the retained image
+doesn't. For step 3 it sets the function's least age to 0: the module won't take less than a day. Every wait has a
 bound, and raises when it reaches it.
 """
 
@@ -21,7 +23,7 @@ import json
 import uuid
 from os import path as osp
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Set
 
 import boto3
 import pytest
@@ -38,10 +40,10 @@ from tests.archive_behaviour import (
 )
 from tests.conftest import LOG, TERRAFORM_ROOT_DIR, prepare_terraform_root
 from tests.ecr_images import (
+    Deadline,
     buildx_push,
     docker_available,
     docker_login,
-    wait_for_findings,
 )
 from tests.test_vulnerable_image_cleanup_e2e import VULNERABLE_BASE
 
@@ -56,6 +58,102 @@ CANDIDATE = "deployed-at-1"
 RETAINED = "pinned"
 # The function reads the candidates' pull records for two minutes before it archives. Its own timeout is 300 s.
 INVOKE_TIMEOUT = 330
+
+
+class ImagePair:
+    """
+    The rollback candidate and the retained image.
+
+    :param repository: The test's repository.
+    :param inspector: The Inspector client.
+    """
+
+    def __init__(self, repository: ArchiveRepository, inspector: Any) -> None:
+        self._repository = repository
+        self._inspector = inspector
+
+    # --- Public methods ---
+
+    def push(self, directory: Path) -> None:
+        """
+        Build and push the candidate, then the retained image.
+
+        :param directory: An empty directory for the build contexts.
+        """
+        docker_login(self._repository.ecr)
+        with Docker().builder() as builder:
+            for tag, base in ((CANDIDATE, VULNERABLE_BASE), (RETAINED, FIXED_BASE)):
+                context = directory / tag
+                context.mkdir()
+                (context / "image.txt").write_text(f"{tag}\n")
+                (context / "Dockerfile").write_text(
+                    f"FROM {base}\nCOPY image.txt /image.txt\n"
+                )
+                buildx_push(builder, str(context), f"{self._repository.url}:{tag}")
+
+    def wait_for_fixed(self, candidate: str, retained: str, timeout: float) -> Set[str]:
+        """
+        Wait until Inspector shows, on three reads in a row, the same vulnerabilities that would have the cleanup delete
+        the candidate and that it doesn't find in the retained image, and at least one. The bases' digests say which
+        packages the images hold, not what Inspector finds in them today. Read here without the cleanup's own code.
+
+        :param candidate: The candidate's platform image.
+        :param retained: The retained image's platform image.
+        :param timeout: How long to wait, in seconds.
+        :return: The vulnerabilities' ids.
+        :raise TimeoutError: if it doesn't in time.
+        """
+        deadline = Deadline(timeout)
+        previous: Set[str] = set()
+        agreed = 0
+        while True:
+            in_candidate = {
+                finding["packageVulnerabilityDetails"]["vulnerabilityId"]
+                for finding in self._findings(candidate)
+                if finding["status"] == ACTIVE
+                and finding["severity"] in InspectorReader.SEVERITIES
+                and finding["fixAvailable"] == "YES"
+            }
+            in_retained = {
+                finding["packageVulnerabilityDetails"]["vulnerabilityId"]
+                for finding in self._findings(retained)
+                if finding["status"] != "CLOSED"
+            }
+            fixed = in_candidate - in_retained
+            LOG.info(
+                "%d vulnerabilities to act on in the candidate, %d of any kind in the retained image, %d only in the "
+                "candidate: %s",
+                len(in_candidate),
+                len(in_retained),
+                len(fixed),
+                sorted(fixed),
+            )
+            agreed = agreed + 1 if fixed and fixed == previous else int(bool(fixed))
+            previous = fixed
+            deadline.check(f"{agreed} reads in a row that agree: {sorted(fixed)}")
+            if agreed == 3:
+                return fixed
+            deadline.sleep(20)
+
+    # --- Private methods ---
+
+    def _findings(self, digest: str) -> List[Dict[str, Any]]:
+        """
+        :param digest: A platform image.
+        :return: Every finding on it in the test's repository, whatever its status and severity.
+        """
+        return [
+            finding
+            for page in self._inspector.get_paginator("list_findings").paginate(
+                filterCriteria={
+                    "ecrImageRepositoryName": [
+                        {"comparison": "EQUALS", "value": self._repository.name}
+                    ],
+                    "ecrImageHash": [{"comparison": "EQUALS", "value": digest}],
+                }
+            )
+            for finding in page["findings"]
+        ]
 
 
 class CleanupFunction:
@@ -158,25 +256,31 @@ def test_a_superseded_candidate_is_archived(
             "countNumber": 90,
         }
 
-        push_images(repository, tmp_path)
+        client = boto3_session.client("inspector2", region_name=REGION)
+        pair = ImagePair(repository, client)
+        pair.push(tmp_path)
         candidate = repository.read_index(CANDIDATE)
         retained = repository.read_index(RETAINED)
         LOG.info("candidate %s, retained %s", candidate, retained)
-        client = boto3_session.client("inspector2", region_name=REGION)
         inspector = InspectorReader(client, repository.name, repository.arn)
         timeout = ArchiveScenario.INSPECTOR_TIMEOUT
         for image in (candidate, retained):
             inspector.wait_for_coverage(
                 image["platform"], ACTIVE, "SUCCESSFUL", timeout
             )
-        wait_for_findings(client, repository.name, [candidate["platform"]], timeout)
+        fixed = pair.wait_for_fixed(
+            candidate["platform"], retained["platform"], timeout
+        )
+        assert fixed
 
-        # 2. As deployed: both images are new, and so are the findings.
+        # 2. As deployed: both images are new.
         function = CleanupFunction(boto3_session, tf_output["function_name"]["value"])
         summary = function.invoke()
         assert summary["dry_run"] is False
         assert summary["protected"]["recent"] == summary["vulnerable"] >= 1
-        assert summary["candidates"] == summary["superseded"] == 0
+        assert summary["not_superseded_because"] == []
+        assert summary["superseded"] == 1
+        assert summary["candidates"] == 0
 
         # 3. A week later.
         findings = {
@@ -184,7 +288,7 @@ def test_a_superseded_candidate_is_archived(
             for arn, finding in inspector.findings(candidate["platform"]).items()
             if finding["status"] == ACTIVE
         }
-        function.set_environment(MIN_AGE_DAYS="0", SOAK_DAYS="0")
+        function.set_environment(MIN_AGE_DAYS="0")
         summary = function.invoke()
         assert summary["not_superseded_because"] == []
         assert summary["superseded"] == summary["archived"] == 1
@@ -210,22 +314,3 @@ def test_a_superseded_candidate_is_archived(
         assert repository.statuses(after) == after
     if not keep_after:
         repository.check_deleted()
-
-
-def push_images(repository: ArchiveRepository, directory: Path) -> None:
-    """
-    Build and push the candidate, then the retained image.
-
-    :param repository: The test's repository.
-    :param directory: An empty directory for the build contexts.
-    """
-    docker_login(repository.ecr)
-    with Docker().builder() as builder:
-        for tag, base in ((CANDIDATE, VULNERABLE_BASE), (RETAINED, FIXED_BASE)):
-            context = directory / tag
-            context.mkdir()
-            (context / "image.txt").write_text(f"{tag}\n")
-            (context / "Dockerfile").write_text(
-                f"FROM {base}\nCOPY image.txt /image.txt\n"
-            )
-            buildx_push(builder, str(context), f"{repository.url}:{tag}")
