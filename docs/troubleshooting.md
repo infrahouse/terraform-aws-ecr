@@ -80,8 +80,8 @@ The module checks its inputs at plan, and its error says what is wrong. The ones
 - `retain_tags holds exact image tags`: a tag with a wildcard or a character ECR tags can't hold.
 - `vulnerable_image_cleanup_alarm_emails needs at least one address`: the cleanup is on without an alarm email.
 - `vulnerable_image_cleanup_min_severity must be CRITICAL, HIGH, MEDIUM or LOW, in capitals`.
-- `vulnerable_image_cleanup_archive_retain_days must be a whole number, at least 90`: ECR refuses a rule that deletes an
-  archived image sooner.
+- `vulnerable_image_cleanup_archive_retain_days must be a whole number from 90 to 2147483647`: ECR refuses a lifecycle
+  policy with any other number.
 - `enable_vulnerable_image_cleanup_archive_superseded archives the rollback candidates the cleanup protects`: it is on
   with `vulnerable_image_cleanup_protect_rollback_candidates` off, which deletes them. Set only one of the two.
 
