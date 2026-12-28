@@ -2,6 +2,61 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.0] - 2026-12-28
+
+### Bug Fixes
+
+- An archived image of unknown use doesn't stop the rule that archives
+- Act only on what every read of the repository agrees on
+- Supersede nothing while an image that may count isn't known
+- Count late indexes as possible holders, and findings without details
+- Bound the days in the archive, and give rule 2 more time
+
+### Documentation
+
+- The two rules, the archive, and how to restore an image
+- Correct what the archive does to retention, restores and failed archives
+- Look up every digest's status before a restore
+- Say when an image pushed during the run blocks the archive
+- Indexes the last look shows first, and findings that name no image
+- How to go back from the rule that archives, and a run that times out
+- What a run that timed out may have changed, and safe steps back to 1.1.1
+- Wrap a line at 120 characters
+- Tell an archive that stopped from a restore before finishing it
+- Quote the message for the days in the archive as it is now
+
+### Features
+
+- Archive superseded rollback candidates, and keep to the archive's rules
+- Inputs for the cleanup's two rules, and the lifecycle rule for the archive
+
+### Refactor
+
+- Name the two rules' inputs enable_*, as the coding standard asks
+
+### Testing
+
+- Add a root module for the archive behaviour test
+- Record what ECR's archive does to an image
+- Accept either of Docker's words for an archived image
+- Describe the archive root's inputs and outputs
+- Bound the Docker commands and the wait for findings
+- Require each finding to close, and put the scenario in classes
+- Check again that the archive test's repository is gone
+- Give the wait for the same findings one bound
+- Expect Docker's refusal only from the pull
+- Show what the archive scenario's asserts compared
+- Say what ECR answered when it isn't the expected shape
+- Quote outside text in the log
+- The deployed function archives a real rollback candidate
+- Ignore what a run of the archive's end-to-end test leaves
+- Check with Inspector that the candidate has a finding the retained image lacks
+- Wait for the registry to refuse an archived image
+- Check that a finding's resource id is the image's ARN
+- Check the function's timeout, and delete an archived index by hand
+- Check that a run logs its reads again before its first write
+- Document the helper that stops a run
+
 ## [1.1.1] - 2026-11-24
 
 ### Bug Fixes
