@@ -13,7 +13,7 @@ This contains InfraHouse's comprehensive coding standards for Terraform, Python,
 This is an InfraHouse Terraform module (`infrahouse/ecr/aws`, version tracked
 in `locals.tf`) that creates AWS ECR repositories with configurable lifecycle
 policies for automatic image expiration, and an opt-in Lambda that
-deletes the images Inspector reports vulnerable.
+deletes, and if asked archives, the images Inspector reports vulnerable.
 
 Requires Terraform ~> 1.9, AWS provider >= 6.0, < 7.0, and the `null`
 and `time` providers: what `lambda-monitored`, which runs the cleanup,
@@ -34,7 +34,11 @@ The module has three concerns split across files:
   non-null. The dynamic blocks handle: retained tags, count- and
   age-based rollback candidate expiry, count-based tagged expiry,
   age-based tagged expiry, count-based untagged expiry, and age-based
-  untagged expiry
+  untagged expiry. When the cleanup archives (`local.archive_superseded`),
+  a last rule (priority n+7) deletes archived images; it is added to the
+  document's JSON, as the document writes `storage_class` `archive` and
+  `sinceImageTransitioned` only from AWS provider 6.29.0. Otherwise the
+  policy is the document's JSON, untouched
 
 Tagged image rules use `tag_prefix_list` and `tag_pattern_list` for
 filtering. Untagged rules (`expire_days_untagged` /
@@ -52,6 +56,8 @@ are defined in `locals.tf` and merged onto the ECR repository.
   `ecr:BatchGetImage` and `ecr:GetRepositoryPolicy` on the repository;
   `ecr:BatchDeleteImage` on it only when
   `vulnerable_image_cleanup_dry_run` is false;
+  `ecr:UpdateImageStorageClass` on it only when that is false and
+  `vulnerable_image_cleanup_archive_superseded` is true;
   `inspector2:ListFindings`, `inspector2:ListCoverage` and
   `ecr:GetRegistryPolicy` on `*`. ECS and Lambda, read-only, in the
   repository's account and Region: `ecs:ListClusters`,
@@ -63,7 +69,9 @@ are defined in `locals.tf` and merged onto the ECR repository.
   `ecs:DescribeServiceRevisions` on its services and service
   deployments or revisions (each names both types);
   `lambda:GetFunction` on its functions. The function gets the
-  repository's ARN as `REPOSITORY_ARN`.
+  repository's ARN as `REPOSITORY_ARN`, and `MIN_AGE_NEWER_ONLY` and
+  `ARCHIVE_SUPERSEDED` only when they are on, so a caller with both off
+  sees no change to the environment.
 - **vulnerable_image_cleanup/cleanup.py**: the handler and the AWS I/O:
   reads ECR (every image, every index's manifest, the repository's and
   the registry's policies), Inspector (findings, coverage), ECS (every
@@ -73,11 +81,14 @@ are defined in `locals.tf` and merged onto the ECR repository.
   DescribeServiceRevisions request across services) and Lambda (every
   version of every container image function); decides; reads again
   the candidates' pull records and the running tasks (`recheck`); then
-  deletes or, dry, only logs.
+  deletes and archives or, dry, only logs.
 - **vulnerable_image_cleanup/selection.py**: the rules, as pure Python
   over botocore-shaped answers: the view of what runs (`Runtime`,
   `RuntimeBuilder`) and the policies' gaps (`repository_policy_gaps`,
-  `registry_policy_gaps`) included.
+  `registry_policy_gaps`) included. `judge()` gives each unit's reasons;
+  `Baseline` is the units in use or retained, and what Inspector finds in
+  them; `Rules` applies the two opt-in rules and the archived indexes;
+  `RemovalOrder` says which manifests go with a unit.
 - **vulnerable_image_cleanup/requirements.txt**: `boto3 ~= 1.41`, the
   first release whose botocore models Inspector's `inUseCount` and
   `lastInUseAt` and ECR's `imageStatus`. Botocore drops fields its model
@@ -94,8 +105,32 @@ The rules, which must stay right:
   keeping), while `vulnerable_image_cleanup_protect_rollback_candidates`;
   in use (ECS or Lambda runs it; `inUseCount` > 0, or `lastInUseAt` or
   ECR's `lastRecordedPullTime` of a platform image or single manifest
-  within the soak); pushed within the least age; not ACTIVE; use
-  unknown.
+  within the soak); pushed within the least age; restored
+  (`lastActivatedAt`) within the least age, as a restore changes neither
+  the push nor the pull time; not ACTIVE; perhaps in an archived index
+  (`in_archived_index`); use unknown.
+- `min_age_newer_only` (opt-in): the least age protects only units pushed
+  at or after the newest unit in use or retained; an older one keeps
+  `PASSED_OVER_MIN_AGE`, a day. No other reason changes.
+- `archive_superseded` (opt-in): a unit whose only reason is
+  `rollback_candidate` is archived when Inspector has reported a
+  qualifying vulnerability on it for the soak that no unit in use or
+  retained has. Those units' findings are read by themselves
+  (`read_vulnerabilities`: any severity and fix, suppressed too), before
+  deciding and again after `recheck`, as one ListFindings answer may miss
+  some; every read counts. None is superseded when nothing is in use or
+  retained, any unit's use is unknown, or a runnable manifest of such a
+  unit isn't scanned (`SCANNED`) or its findings weren't read.
+- Archived images: ECR returns no manifest of one that isn't ACTIVE
+  (BatchGetImage answers `ImageInaccessible`), so only ACTIVE ones are
+  read; the others are kept, and logged. `Repository.unread` holds the
+  archived indexes. An ACTIVE non-index manifest that no readable index
+  references may belong to one pushed no earlier: never deleted. It is
+  archived when the rule is on and only a stopped archive explains it
+  (every such index ARCHIVED, neither in use nor retained, and the
+  manifest not restored since it was archived), after a second look at
+  the indexes' status; otherwise kept. A restore, even one left halfway,
+  is never undone.
 - In use by ECS or Lambda (`use_judged_by` `ecs` or `lambda`, the
   uses in `in_use_by`): a running ECS task (any cluster; its
   `imageDigest`, the index's in production, or its reference); a
@@ -146,15 +181,21 @@ The rules, which must stay right:
   `RECHECK_READS` (13) times, `RECHECK_INTERVAL` (10 s) apart, then the
   running ECS tasks, and judges again with any newer pull and every
   use either read of the tasks showed; that only adds protection, so
-  one round is enough. Dry runs read again too.
+  one round is enough. With the two rules a new use could remove some:
+  so `plan(earlier=...)` keeps the first plan's newest push time, and
+  supersedes only what that plan did. Dry runs read again too.
 - Fail closed: any API error, failed page or unreadable manifest raises
   before a deletion, in the reads of the policy, ECS and Lambda too, and
   so does a task or service ECS lists but doesn't describe. ECR's `ImageReferencedByManifestList` or any other
   refusal (but `ImageNotFound`) fails the run, after a `delete_failed`
-  line names the digests ECR deleted (`DeletionError.deleted`).
+  line names the digests ECR deleted (`DeletionError.deleted`). One that
+  names only archived indexes is no failure: the manifest stays. A failed
+  archive logs `archive_failed` (`ArchiveError.archived`) and fails too.
 - Deletion order: the index alone, then its manifests that no index
-  still in the repository references, level by level. Oldest first, up
-  to `vulnerable_image_cleanup_max_deletions`.
+  still in the repository references, level by level. An archive: the
+  same, with the manifests that no ACTIVE index references, those with
+  findings last. Oldest first, up to
+  `vulnerable_image_cleanup_max_deletions` of both together.
 
 ## Build and Development Commands
 
@@ -202,6 +243,13 @@ The vulnerable image cleanup's tests:
   such as a delete in a dry run. It checks a request's shape, not ECS's
   rules: the tests' ECS client refuses a DescribeServiceDeployments or
   DescribeServiceRevisions request across services, as ECS does.
+- `tests/test_vulnerable_image_cleanup_archive.py`: the same, for the
+  archive and the two rules, over the other file's `Repo`.
+- `tests/test_vulnerable_image_cleanup_plan.py`
+  (`test_data/vulnerable_image_cleanup_plan/archive.tftest.hcl`): no AWS,
+  but Terraform 1.11 and the network for `terraform init`; `terraform
+  test` on a copy of the module, at AWS provider 6.0.0 and the newest:
+  the lifecycle JSON, the role's statements and the refused inputs.
 - `tests/test_vulnerable_image_cleanup_dry_run.py`
   (`test_data/vulnerable_image_cleanup_dry_run/`): on and dry, a
   repository with nothing vulnerable, two ECS services scaled to zero
@@ -226,6 +274,10 @@ The vulnerable image cleanup's tests:
   Inspector's scans record a pull of a platform image, and deletion,
   reading Inspector's real coverage with the function's code, the reads
   again included.
+- `tests/test_vulnerable_image_cleanup_archive_e2e.py`
+  (`test_data/vulnerable_image_cleanup_archive_e2e/`): needs `docker
+  buildx`, in us-west-2; the deployed function archives a real rollback
+  candidate, and Inspector closes its findings.
 - `tests/test_module.py` checks the cleanup creates nothing when off.
 - `tests/ecr_images.py`: helpers that push images.
 

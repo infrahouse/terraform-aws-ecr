@@ -168,6 +168,10 @@ A deletion can't be undone, so first put every tag that something pins in `retai
 [vulnerable-image-cleanup example](https://github.com/infrahouse/terraform-aws-ecr/tree/main/examples/vulnerable-image-cleanup)
 is a complete configuration.
 
+After that, two more inputs clear the images a deployed fix replaced within days:
+`vulnerable_image_cleanup_min_age_newer_only` and `vulnerable_image_cleanup_archive_superseded`. Turn them on in a dry
+run too. See [Configuration](configuration.md#vulnerable-image-cleanup).
+
 - [Examples](examples.md): complete configurations for common cases
 - [Configuration](configuration.md): every input, and when to change it
 - [Troubleshooting](troubleshooting.md): what can go wrong, and what to do

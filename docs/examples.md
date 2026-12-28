@@ -109,6 +109,9 @@ tagged-image rule protects nothing from it: a vulnerable image among the 30 newe
 something else protects it. It also keeps an image in use or used within 2 days, an image pushed within 7 days, and an
 image whose use it can't judge. Each run deletes at most 10 images, the oldest first, once deletion is on.
 
+To archive the vulnerable rollback candidates once their fix is deployed, add
+`vulnerable_image_cleanup_archive_superseded = true`; see [Architecture](architecture.md#the-two-opt-in-rules).
+
 It needs Amazon Inspector's ECR scanning in the account and Region, and `python3`, `pip3`, the AWS CLI and `jq` where
 Terraform runs. The example's README shows how to run it now and read its log lines. A deletion can't be undone: before
 you turn deletion on, put every tag that something pins in `retain_tags`.

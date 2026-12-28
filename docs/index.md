@@ -66,6 +66,9 @@ with a role of this account looks like this account to the policies: put the tag
 - **Vulnerable image cleanup**, off by default and dry when on: a scheduled Lambda, monitored by
   [terraform-aws-lambda-monitored](https://github.com/infrahouse/terraform-aws-lambda-monitored), with alarm emails
   and JSON logs of every decision.
+- **Two rules for the cleanup**, each off by default, that clear the vulnerable images a deployed fix replaced: one
+  doesn't wait for builds that were passed over, the other
+  [archives](architecture.md#the-two-opt-in-rules) the rollback candidates.
 - **Terraform 1.9 or later, below 2.0, and AWS provider 6** (`>= 6.0, < 7.0`).
 
 ## Quick Start
