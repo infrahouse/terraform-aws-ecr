@@ -672,6 +672,7 @@ class Repo:
         reread: bool = True,
         recheck_changes: Sequence[Dict[str, Dict[str, Any]]] = (),
         last_look: Optional[Dict[str, Optional[Dict[str, Any]]]] = None,
+        pushed_meanwhile: Optional["Repo"] = None,
         **overrides: Any,
     ) -> Dict[str, Any]:
         """
@@ -696,6 +697,7 @@ class Repo:
         ``recheck_changes`` gives, for each of those reads, what else changed in DescribeImages' answer for an image
         since the first read. ``last_look`` gives the same for the run's last look at the whole repository, which
         follows them, or None for an image that is gone; without ``recheck``, it finds nothing new either.
+        ``pushed_meanwhile`` has the images that only this last look shows: the run must read their manifests then.
         """
         rechecked: List[List[str]] = []
 
@@ -725,7 +727,9 @@ class Repo:
                     )
             stand_ins = contextlib.ExitStack()
             if recheck is None:
-                assert not recheck_changes and not last_look, "Name what is read again."
+                assert not (
+                    recheck_changes or last_look or pushed_meanwhile
+                ), "Name what is read again."
                 stand_ins.enter_context(
                     mock.patch.object(cleanup, "recheck", found_nothing_new)
                 )
@@ -737,7 +741,7 @@ class Repo:
             elif recheck:
                 self.stub_recheck(stubs.ecr, recheck, recheck_pulls, recheck_changes)
                 self.stub_tasks(stubs.ecs, self.tasks_on_recheck or self.tasks)
-                self.stub_last_look(stubs.ecr, last_look or {})
+                self.stub_last_look(stubs.ecr, last_look or {}, pushed_meanwhile)
             ecr_stub = stubs.ecr
             for number, batch in enumerate(deletions):
                 if number == throttled:
@@ -802,7 +806,8 @@ class Repo:
 
         :param ecr_stub: The ECR client's stubber.
         :param digests: The images the run must archive.
-        :param error: One of them, and the error code ECR gives for it. No call is expected after it, unless the image is gone.
+        :param error: One of them, and the error code ECR gives for it. No call is expected after it, unless the image
+            is gone.
         :param status: The status ECR's answers show.
         """
         for image_digest in digests:
@@ -834,13 +839,17 @@ class Repo:
             )
 
     def stub_last_look(
-        self, ecr_stub: Stubber, changes: Dict[str, Optional[Dict[str, Any]]]
+        self,
+        ecr_stub: Stubber,
+        changes: Dict[str, Optional[Dict[str, Any]]],
+        pushed: Optional["Repo"] = None,
     ) -> None:
         """
         Answer the run's last look at the whole repository.
 
         :param ecr_stub: The ECR client's stubber.
         :param changes: What changed since the first read, by image; None for an image that is gone.
+        :param pushed: The images that came since the first read. The run reads the manifests of those only.
         """
         ecr_stub.add_response(
             "describe_images",
@@ -850,6 +859,7 @@ class Repo:
                     for detail in self.details
                     if changes.get(detail["imageDigest"], {}) is not None
                 ]
+                + (pushed.details if pushed else [])
             },
             {
                 "registryId": REGISTRY,
@@ -858,6 +868,8 @@ class Repo:
                 "maxResults": 1000,
             },
         )
+        if pushed:
+            pushed.stub_manifests(ecr_stub)
 
     @staticmethod
     def stub_findings_of(
@@ -1126,6 +1138,14 @@ class Repo:
 
     def stub_ecr_reads(self, ecr_stub: Stubber) -> None:
         ecr_stub.add_response("describe_images", {"imageDetails": self.details})
+        self.stub_manifests(ecr_stub)
+
+    def stub_manifests(self, ecr_stub: Stubber) -> None:
+        """
+        Answer the read of the manifests of the ACTIVE indexes, if there are any.
+
+        :param ecr_stub: The ECR client's stubber.
+        """
         wanted = [
             d["imageDigest"]
             for d in self.details

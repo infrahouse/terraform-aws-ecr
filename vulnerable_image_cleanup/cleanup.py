@@ -21,6 +21,7 @@ from typing import (
     Any,
     Dict,
     FrozenSet,
+    Iterable,
     Iterator,
     List,
     Mapping,
@@ -212,20 +213,20 @@ class ImagesAgain:
                 found.extend(details)
         return found
 
-    def read_all(self, candidates: Sequence[str]) -> List[Dict[str, Any]]:
+    def read_all(self, known: Iterable[str]) -> List[Dict[str, Any]]:
         """
         Read the whole repository once more.
 
-        :param candidates: Every manifest the run may delete or archive.
-        :return: Every image, whatever its status, as DescribeImages gives it now. A candidate that isn't among them, as
+        :param known: Every image the first read showed.
+        :return: Every image, whatever its status, as DescribeImages gives it now. A known one that isn't among them, as
             the lifecycle or someone deleted it meanwhile, has the status ``NOT_LISTED``: so the run leaves the rest of
-            its image for the next one.
+            a candidate for the next one, and compares no candidate with an image that is gone.
         """
         details = read_images(self._settings, self._ecr)
         listed = {detail["imageDigest"] for detail in details}
         return details + [
             {"imageDigest": digest, "imageStatus": NOT_LISTED}
-            for digest in candidates
+            for digest in known
             if digest not in listed
         ]
 
@@ -242,14 +243,14 @@ class DeployedFindings:
         self._settings = settings
         self._inspector = inspector
 
-    def read(self, digests: Sequence[str]) -> Dict[str, FrozenSet[str]]:
+    def read(self, digests: Sequence[str]) -> Dict[str, FrozenSet[Optional[str]]]:
         """
         Read every finding on some images, suppressed ones too, whatever its severity, and whether it has a fix or not.
 
         :param digests: The images.
-        :return: The ids of the vulnerabilities found in each.
+        :return: The ids of the vulnerabilities found in each; None among them for a finding without an id.
         """
-        found: Dict[str, Set[str]] = {digest: set() for digest in digests}
+        found: Dict[str, Set[Optional[str]]] = {digest: set() for digest in digests}
         for chunk in _chunks(digests, FINDINGS_FILTER_SIZE):
             pages = self._inspector.get_paginator("list_findings").paginate(
                 filterCriteria={
@@ -266,7 +267,7 @@ class DeployedFindings:
                     for image in Evidence.images_of(finding, self._settings):
                         if image["imageHash"] in found:
                             found[image["imageHash"]].add(
-                                Evidence.vulnerability_of(finding)
+                                Evidence.vulnerability_id_of(finding)
                             )
         return {digest: frozenset(ids) for digest, ids in found.items()}
 
@@ -478,26 +479,30 @@ def decide(settings: Settings, clients: Clients, now: datetime) -> Plan:
     if deployed:
         # A candidate is superseded by a finding that no image in use or retained has, so those images' findings are
         # read by themselves: the first read leaves out the less severe ones, and those without a fix.
-        evidence = evidence.with_all_vulnerabilities(
+        evidence = evidence.with_all_vulnerability_ids(
             DeployedFindings(settings, clients.inspector).read(deployed)
         )
         plan = selection.plan(repository, evidence, view, settings, now)
     # One answer isn't enough to delete: read again the records of every candidate's runnable manifests, then the
     # running ECS tasks, right before deleting, to catch a pull or a task that started during the run. Last, look at
     # the whole repository once more: a tag, a restore or an archive that came meanwhile may be on any manifest, or on
-    # an index in the archive. What a read shows can only protect more (selection.plan's earlier sees to it), so
-    # judging again with it needs no further read.
+    # an index in the archive, and an image pushed meanwhile may be in use, or share a candidate's manifest. What a read
+    # shows can only protect more (selection.plan's earlier sees to it), so judging again with it needs no further read.
     digests = plan.recheck_digests
     if not plan.candidates:
         return plan
     details, tasks = recheck(settings, clients, digests)
     if plan.supersedes:
         # Inspector's answers may miss a finding now and then: what either read shows counts.
-        evidence = evidence.with_all_vulnerabilities(
+        evidence = evidence.with_all_vulnerability_ids(
             DeployedFindings(settings, clients.inspector).read(deployed)
         )
+    last_look = ImagesAgain(settings, clients.ecr).read_all(repository.images)
+    late = [
+        detail for detail in last_look if detail["imageDigest"] not in repository.images
+    ]
     seen_again = repository.with_details(
-        details + ImagesAgain(settings, clients.ecr).read_all(plan.digests)
+        details + last_look, read_manifests(settings, clients.ecr, late)
     )
     # Only a pull newer than the first read's says something new.
     newer = {
@@ -515,15 +520,14 @@ def decide(settings: Settings, clients: Clients, now: datetime) -> Plan:
         for verdict in plan.candidates
         if verdict.unit.root not in still
     )
-    _log(
-        "recheck",
-        settings,
-        {
-            "read_again": digests,
-            "pulled": {digest: moment.isoformat() for digest, moment in newer.items()},
-            "dropped": list(dropped),
-        },
-    )
+    facts = {
+        "read_again": digests,
+        "pulled": {digest: moment.isoformat() for digest, moment in newer.items()},
+        "dropped": list(dropped),
+    }
+    if seen_again.late:
+        facts["late"] = sorted(seen_again.late)
+    _log("recheck", settings, facts)
     return replace(rejudged, pulled_on_recheck=tuple(newer), dropped_on_recheck=dropped)
 
 
