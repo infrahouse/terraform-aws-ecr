@@ -131,7 +131,7 @@ class Docker:
             try:
                 remove()
             except DockerError as error:
-                LOG.error("The cleanup after a failure failed too: %s", error)
+                LOG.error("The cleanup after a failure failed too: %r", error)
             raise
         remove()
 
@@ -153,8 +153,9 @@ class Docker:
             raise DockerError(
                 f"{command} took longer than {self._timeout} s"
             ) from error
+        # Quoted, so that a line of Docker's can't pass for one of the test's, or for a command to the CI runner.
         LOG.info(
-            "%s: exit %d %s", command, result.returncode, result.stderr or result.stdout
+            "%s: exit %d %r", command, result.returncode, result.stderr or result.stdout
         )
         if result.returncode != 0:
             raise DockerError(f"{command}: exit {result.returncode}: {result.stderr}")
@@ -272,7 +273,7 @@ class ArchiveRepository:
                 repositoryName=self.name, imageIds=[{key: reference}]
             )["failures"]
         ]
-        LOG.info("Pull %s: %s %s, BatchGetImage %s", reference, status, code, failures)
+        LOG.info("Pull %s: %s %r, BatchGetImage %s", reference, status, code, failures)
         return status, code, failures
 
     @staticmethod
@@ -323,7 +324,7 @@ class ArchiveRepository:
             self.ecr.exceptions.ImageStorageClassUpdateNotSupportedException
         ) as error:
             self.set_storage_class(digest, storage_class)
-        LOG.info("%s to %s: %s", digest, storage_class, error.value)
+        LOG.info("%s to %s: %r", digest, storage_class, error.value)
         return str(error.value)
 
     def rollback_candidates(self, count: int) -> Set[str]:
@@ -365,7 +366,7 @@ class ArchiveRepository:
             imageId={"imageDigest": digest},
             targetStorageClass=storage_class,
         ).get("imageStatus", "no imageStatus")
-        LOG.info("%s to %s: %s", digest, storage_class, status)
+        LOG.info("%s to %s: %r", digest, storage_class, status)
         return status
 
     def statuses(self, digests: Collection[str]) -> Dict[str, str]:
