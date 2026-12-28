@@ -158,6 +158,13 @@ class ArchiveRepository:
         self.region = arn.split(":")[3]
         self.ecr = session.client("ecr", region_name=self.region)
 
+    def check_deleted(self) -> None:
+        """
+        Check that ECR no longer knows the repository.
+        """
+        with pytest.raises(self.ecr.exceptions.RepositoryNotFoundException):
+            self.ecr.describe_repositories(repositoryNames=[self.name])
+
     def describe(self) -> Dict[str, Dict[str, Any]]:
         """
         :return: DescribeImages' details of every image, whatever its status, by digest.

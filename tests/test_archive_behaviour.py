@@ -48,7 +48,7 @@ def test_archive_and_restore(
     tmp_path: Path,
 ) -> None:
     """
-    Make a repository with the module, run the scenario in it, and destroy it.
+    Make a repository with the module, run the scenario in it, destroy it, and check that it is gone.
 
     :param test_role_arn: The role Terraform assumes, if any.
     :param keep_after: Whether to keep the repository.
@@ -70,3 +70,5 @@ def test_archive_and_restore(
             tf_output["repository_url"]["value"],
         )
         ArchiveScenario(boto3_session, repository, Docker(), tmp_path).run()
+    if not keep_after:
+        repository.check_deleted()
