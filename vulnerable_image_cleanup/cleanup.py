@@ -1,10 +1,11 @@
 """
-Deletes the images of one ECR repository that Inspector reports vulnerable and that nothing protects.
+Deletes the images of one ECR repository that Inspector reports vulnerable and that nothing protects, and if asked,
+archives the rollback candidates whose fix is deployed.
 
 A run reads the repository, Inspector, the repository's policy, and what ECS and Lambda run in the repository's account
 and Region; decides (see ``selection``); reads again the candidates' pull records and the running ECS tasks; then
-deletes up to the cap, or in a dry run, only logs what it would delete. Any error from AWS, throttling that outlasts
-the retries, or a page it can't read fails the run before it deletes anything: the monitored Lambda alarms.
+deletes and archives up to the cap, or in a dry run, only logs what it would. Any error from AWS, throttling that
+outlasts the retries, or a page it can't read fails the run before it deletes anything: the monitored Lambda alarms.
 """
 
 from __future__ import annotations
@@ -12,17 +13,38 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
+from typing import (
+    Any,
+    Dict,
+    FrozenSet,
+    Iterable,
+    Iterator,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+)
 
 import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
 import selection
-from selection import Evidence, Plan, Repository, Runtime, RuntimeBuilder, Settings
+from selection import (
+    Evidence,
+    Plan,
+    Removal,
+    Repository,
+    Runtime,
+    RuntimeBuilder,
+    Settings,
+)
 
 LOG = logging.getLogger()
 LOG.setLevel(logging.INFO)
@@ -35,6 +57,8 @@ BATCH_SIZE = 100
 TASKS_BATCH_SIZE = 100
 SERVICES_BATCH_SIZE = 10
 REVISIONS_BATCH_SIZE = 20
+# ListFindings takes at most 10 values of one filter.
+FINDINGS_FILTER_SIZE = 10
 ACCEPTED_MEDIA_TYPES = [
     "application/vnd.oci.image.index.v1+json",
     "application/vnd.docker.distribution.manifest.list.v2+json",
@@ -47,7 +71,12 @@ ACCEPTED_MEDIA_TYPES = [
 REQUIRED_MODEL_FIELDS = {
     ("inspector2", "EcrContainerImageMetadata"): ("inUseCount", "lastInUseAt"),
     ("ecr", "DescribeImagesFilter"): ("imageStatus",),
-    ("ecr", "ImageDetail"): ("imageStatus", "lastRecordedPullTime"),
+    ("ecr", "ImageDetail"): (
+        "imageStatus",
+        "lastRecordedPullTime",
+        "lastArchivedAt",
+        "lastActivatedAt",
+    ),
     ("ecs", "Container"): ("image", "imageDigest"),
     ("ecs", "Service"): (
         "deployments",
@@ -71,9 +100,14 @@ REQUIRED_MODEL_FIELDS = {
 # For about five minutes after an image's first pull shows, DescribeImages answers flap: in the test account, 22% to 60%
 # of reads lost the pull time, in runs of up to 18 s. So the images judged never pulled are read again before the job
 # deletes: 13 reads, 10 s apart, a span of 2 minutes. Replayed against the reads that measured the flapping, that
-# schedule lost the pull in none of about 15,000 start times. It fits the function's 300 s timeout.
+# schedule lost the pull in none of about 15,000 start times. It fits the function's timeout, 300 s at least.
 RECHECK_READS = 13
 RECHECK_INTERVAL = 10.0
+# The status of an image the run was about to delete or archive, and ECR no longer lists.
+NOT_LISTED = "NOT_LISTED"
+
+# The digests in ECR's reason for a refusal: the indexes that reference the image.
+_DIGESTS = re.compile(r"sha256:[0-9a-f]{64}")
 
 
 class CleanupError(RuntimeError):
@@ -91,6 +125,19 @@ class DeletionError(CleanupError):
     def __init__(self, message: str, deleted: Sequence[str]) -> None:
         super().__init__(message)
         self.deleted = list(deleted)
+
+
+class ArchiveError(CleanupError):
+    """
+    An archive that failed part way.
+
+    :param message: What failed.
+    :param archived: The digests ECR archived before it failed.
+    """
+
+    def __init__(self, message: str, archived: Sequence[str]) -> None:
+        super().__init__(message)
+        self.archived = list(archived)
 
 
 @dataclass(frozen=True)
@@ -128,6 +175,244 @@ class Clients:
         )
 
 
+class ImagesAgain:
+    """
+    What ECR says of the images again, right before the run acts on them.
+
+    :param settings: The job's settings.
+    :param ecr: An ECR client.
+    """
+
+    def __init__(self, settings: Settings, ecr: Any) -> None:
+        self._settings = settings
+        self._ecr = ecr
+
+    def read(self, digests: Sequence[str]) -> List[Dict[str, Any]]:
+        """
+        Read images with DescribeImages, ``RECHECK_READS`` times, ``RECHECK_INTERVAL`` seconds apart.
+
+        :param digests: The images.
+        :return: What each read gave of each image, in order: a pull, a tag or a status that only one read shows counts.
+        :raise CleanupError: if ECR doesn't return one of them.
+        """
+        found: List[Dict[str, Any]] = []
+        for number in range(RECHECK_READS):
+            if number and digests:
+                time.sleep(RECHECK_INTERVAL)
+            for chunk in _chunks(digests, BATCH_SIZE):
+                details = self._ecr.describe_images(
+                    registryId=self._settings.registry_id,
+                    repositoryName=self._settings.repository_name,
+                    imageIds=[{"imageDigest": digest} for digest in chunk],
+                )["imageDetails"]
+                missing = sorted(
+                    set(chunk) - {detail["imageDigest"] for detail in details}
+                )
+                if missing:
+                    raise CleanupError(f"ECR didn't return the images {missing}")
+                found.extend(details)
+        return found
+
+    def read_all(self, known: Iterable[str]) -> List[Dict[str, Any]]:
+        """
+        Read the whole repository once more.
+
+        :param known: Every image the first read showed.
+        :return: Every image, whatever its status, as DescribeImages gives it now. A known one that isn't among them, as
+            the lifecycle or someone deleted it meanwhile, has the status ``NOT_LISTED``: so the run leaves the rest of
+            a candidate for the next one, and compares no candidate with an image that is gone.
+        """
+        details = read_images(self._settings, self._ecr)
+        listed = {detail["imageDigest"] for detail in details}
+        return details + [
+            {"imageDigest": digest, "imageStatus": NOT_LISTED}
+            for digest in known
+            if digest not in listed
+        ]
+
+
+class DeployedFindings:
+    """
+    What Inspector finds in the images in use or retained.
+
+    :param settings: The job's settings.
+    :param inspector: An Inspector2 client.
+    """
+
+    def __init__(self, settings: Settings, inspector: Any) -> None:
+        self._settings = settings
+        self._inspector = inspector
+
+    def read(self, digests: Sequence[str], evidence: Evidence) -> Evidence:
+        """
+        Read every finding on some images, suppressed ones too, whatever its severity, and whether it has a fix or not.
+
+        :param digests: The images.
+        :param evidence: What Inspector said so far.
+        :return: The evidence with the ids of the vulnerabilities found in each, and the findings that name no image.
+        """
+        found: Dict[str, Set[Optional[str]]] = {digest: set() for digest in digests}
+        unplaced: Set[str] = set()
+        for chunk in _chunks(digests, FINDINGS_FILTER_SIZE):
+            pages = self._inspector.get_paginator("list_findings").paginate(
+                filterCriteria={
+                    "awsAccountId": [_equals(self._settings.registry_id)],
+                    "ecrImageRepositoryName": [_equals(self._settings.repository_name)],
+                    "resourceType": [_equals("AWS_ECR_CONTAINER_IMAGE")],
+                    "findingStatus": [_equals("ACTIVE"), _equals("SUPPRESSED")],
+                    "ecrImageHash": [_equals(digest) for digest in chunk],
+                },
+                PaginationConfig={"PageSize": 100},
+            )
+            for page in pages:
+                for finding in page["findings"]:
+                    images = Evidence.digests_of(finding)
+                    if images is None:
+                        unplaced.add(
+                            finding.get("findingArn", "a finding without an ARN")
+                        )
+                    for digest in found.keys() & (images or ()):
+                        found[digest].add(Evidence.vulnerability_id_of(finding))
+        return evidence.with_all_vulnerability_ids(
+            {digest: frozenset(ids) for digest, ids in found.items()},
+            frozenset(unplaced),
+        )
+
+
+class Remover:
+    """
+    Deletes or archives images, one unit at a time, and logs what ECR did.
+
+    :param settings: The job's settings.
+    :param ecr: An ECR client.
+    :param unread: The indexes in the archive, whose manifests the job couldn't read.
+    """
+
+    def __init__(self, settings: Settings, ecr: Any, unread: FrozenSet[str]) -> None:
+        self._settings = settings
+        self._ecr = ecr
+        self._unread = unread
+
+    # --- Public methods ---
+
+    def remove(self, removal: Removal) -> bool:
+        """
+        :param removal: What to delete or archive, in order.
+        :return: True if ECR deleted or archived any of it.
+        :raise DeletionError: if a deletion fails.
+        :raise ArchiveError: if an archive fails.
+        """
+        if removal.action == selection.ARCHIVE:
+            return self._archive(removal)
+        return self._delete(removal)
+
+    # --- Private methods ---
+
+    def _delete(self, removal: Removal) -> bool:
+        """
+        :param removal: What to delete.
+        :return: False if an index in the archive references its root: it is kept whole.
+        :raise DeletionError: if a deletion fails.
+        """
+        root = removal.verdict.unit.root
+        deleted: List[str] = []
+        held: Dict[str, List[str]] = {}
+        for batch in removal.batches:
+            try:
+                deleted.extend(
+                    delete_images(self._settings, self._ecr, batch, self._unread, held)
+                )
+            except DeletionError as error:
+                _log(
+                    "delete_failed",
+                    self._settings,
+                    dict(
+                        removal.describe(),
+                        deleted_digests=deleted + error.deleted,
+                        error=str(error),
+                    ),
+                )
+                raise
+            if root in held:
+                kept = replace(
+                    removal.verdict,
+                    reasons=frozenset({selection.IN_ARCHIVED_INDEX}),
+                    may_belong_to=tuple(held[root]),
+                )
+                _log(
+                    "kept",
+                    self._settings,
+                    dict(kept.describe(), reasons=sorted(kept.reasons)),
+                )
+                return False
+        facts = removal.describe()
+        facts["digests"] = [digest for digest in facts["digests"] if digest not in held]
+        facts["kept_for_another_index"] += list(held)
+        _log("deleted", self._settings, facts)
+        return True
+
+    def _archive(self, removal: Removal) -> bool:
+        """
+        Archive the images one after the other: ECR takes an index first, then what it references. What the run archived
+        stays so when a call fails.
+
+        :param removal: What to archive.
+        :return: False if every image of it was deleted meanwhile, so ECR archived none.
+        :raise ArchiveError: if ECR refuses to archive one, or a call fails.
+        """
+        archived: List[str] = []
+        missing: List[str] = []
+        for digest in removal.digests:
+            try:
+                (archived if self._archive_image(digest) else missing).append(digest)
+            except CleanupError as error:
+                _log(
+                    "archive_failed",
+                    self._settings,
+                    dict(
+                        removal.describe(),
+                        archived_digests=archived,
+                        missing_digests=missing,
+                        error=str(error),
+                    ),
+                )
+                raise ArchiveError(str(error), archived) from error
+        facts = dict(removal.describe(), digests=archived)
+        if missing:
+            facts["missing_digests"] = missing
+        _log("archived" if archived else "already_deleted", self._settings, facts)
+        return bool(archived)
+
+    def _archive_image(self, digest: str) -> bool:
+        """
+        :param digest: An image.
+        :return: True if ECR archived it; False if it isn't in the repository any more.
+        :raise CleanupError: if ECR refuses, the call fails, or its answer shows another status.
+        """
+        try:
+            status = self._ecr.update_image_storage_class(
+                registryId=self._settings.registry_id,
+                repositoryName=self._settings.repository_name,
+                imageId={"imageDigest": digest},
+                targetStorageClass="ARCHIVE",
+            ).get("imageStatus")
+        except (BotoCoreError, ClientError) as error:
+            if (
+                isinstance(error, ClientError)
+                and error.response.get("Error", {}).get("Code")
+                == "ImageNotFoundException"
+            ):
+                return False
+            raise CleanupError(
+                f"UpdateImageStorageClass failed for {digest}: {error}"
+            ) from error
+        if status != selection.ARCHIVED:
+            raise CleanupError(
+                f"ECR was asked to archive {digest}, and shows it as {status}"
+            )
+        return True
+
+
 def lambda_handler(event: Mapping[str, Any], context: Any) -> Dict[str, Any]:
     """
     The Lambda's entry point. The event is ignored: the schedule only triggers a run.
@@ -148,7 +433,7 @@ def run(settings: Settings, clients: Clients, now: datetime) -> Dict[str, Any]:
     :param clients: The clients, in the repository's Region.
     :param now: The time of the run.
     :return: The run's summary.
-    :raise CleanupError: if the run can't read what it needs, or ECR refuses a deletion.
+    :raise CleanupError: if the run can't read what it needs, or ECR refuses a deletion or an archive.
     """
     check_models(clients)
     plan = decide(settings, clients, now)
@@ -197,22 +482,41 @@ def decide(settings: Settings, clients: Clients, now: datetime) -> Plan:
     )
     view = read_view(settings, clients)
     plan = selection.plan(repository, evidence, view, settings, now)
-    # One answer isn't enough to delete: read again the pull records of every candidate's runnable manifests, then the
-    # running ECS tasks, right before deleting, to catch a pull or a task that started during the run. What a read
-    # shows can only protect more, so judging again with it needs no further read.
+    deployed = plan.baseline.digests if settings.archive_superseded else ()
+    findings = DeployedFindings(settings, clients.inspector)
+    if deployed:
+        # A candidate is superseded by a finding that no image in use or retained has, so those images' findings are
+        # read by themselves: the first read leaves out the less severe ones, and those without a fix.
+        evidence = findings.read(deployed, evidence)
+        plan = selection.plan(repository, evidence, view, settings, now)
+    # One answer isn't enough to delete: read again the records of every candidate's runnable manifests, then the
+    # running ECS tasks, right before deleting, to catch a pull or a task that started during the run. Last, look at
+    # the whole repository once more: a tag, a restore or an archive that came meanwhile may be on any manifest, or on
+    # an index in the archive, and an image pushed meanwhile may be in use, or share a candidate's manifest. What a read
+    # shows can only protect more (selection.plan's earlier sees to it), so judging again with it needs no further read.
     digests = plan.recheck_digests
-    if not digests:
+    if not plan.candidates:
         return plan
-    pulls, tasks = recheck(settings, clients, digests)
+    details, tasks = recheck(settings, clients, digests)
+    if plan.supersedes:
+        # Inspector's answers may miss a finding now and then: what either read shows counts.
+        evidence = findings.read(deployed, evidence)
+    last_look = ImagesAgain(settings, clients.ecr).read_all(repository.images)
+    late = [
+        detail for detail in last_look if detail["imageDigest"] not in repository.images
+    ]
+    seen_again = repository.with_details(
+        details + last_look, read_manifests(settings, clients.ecr, late)
+    )
     # Only a pull newer than the first read's says something new.
     newer = {
-        digest: moment
-        for digest, moment in pulls.items()
-        if repository.images[digest].last_pulled_at is None
-        or moment > repository.images[digest].last_pulled_at
+        digest: seen_again.images[digest].last_pulled_at
+        for digest in digests
+        if seen_again.images[digest].last_pulled_at
+        != repository.images[digest].last_pulled_at
     }
     rejudged = selection.plan(
-        repository.with_pulls(newer), evidence, view.merged(tasks), settings, now
+        seen_again, evidence, view.merged(tasks), settings, now, earlier=plan
     )
     still = {verdict.unit.root for verdict in rejudged.candidates}
     dropped = tuple(
@@ -220,34 +524,32 @@ def decide(settings: Settings, clients: Clients, now: datetime) -> Plan:
         for verdict in plan.candidates
         if verdict.unit.root not in still
     )
-    _log(
-        "recheck",
-        settings,
-        {
-            "read_again": digests,
-            "pulled": {digest: moment.isoformat() for digest, moment in newer.items()},
-            "dropped": list(dropped),
-        },
-    )
+    facts = {
+        "read_again": digests,
+        "pulled": {digest: moment.isoformat() for digest, moment in newer.items()},
+        "dropped": list(dropped),
+    }
+    if seen_again.late:
+        facts["late"] = sorted(seen_again.late)
+    _log("recheck", settings, facts)
     return replace(rejudged, pulled_on_recheck=tuple(newer), dropped_on_recheck=dropped)
 
 
 def recheck(
     settings: Settings, clients: Clients, digests: Sequence[str]
-) -> Tuple[Dict[str, datetime], Runtime]:
+) -> Tuple[List[Dict[str, Any]], Runtime]:
     """
-    Read again, right before deleting: the pull records of the candidates' runnable manifests, then the running ECS
-    tasks.
+    Read again, right before deleting: the records of the candidates' runnable manifests, then the running ECS tasks.
 
     :param settings: The job's settings.
     :param clients: The clients.
     :param digests: The candidates' runnable manifests.
-    :return: The latest pull time any read showed, by digest, and what the running tasks name.
+    :return: What each read gave of each manifest, in order, and what the running tasks name.
     """
-    pulls = recheck_pulls(settings, clients.ecr, digests)
+    details = ImagesAgain(settings, clients.ecr).read(digests)
     builder = RuntimeBuilder(settings)
     read_ecs(clients.ecs, builder, services=False)
-    return pulls, builder.build()
+    return details, builder.build()
 
 
 def read_view(settings: Settings, clients: Clients) -> Runtime:
@@ -408,41 +710,6 @@ def read_lambda(lambda_: Any, builder: RuntimeBuilder) -> None:
         builder.add_function_version(function, code)
 
 
-def recheck_pulls(
-    settings: Settings, ecr: Any, digests: Sequence[str]
-) -> Dict[str, datetime]:
-    """
-    Read images again with DescribeImages, ``RECHECK_READS`` times, ``RECHECK_INTERVAL`` seconds apart.
-
-    :param settings: The job's settings.
-    :param ecr: An ECR client.
-    :param digests: The images.
-    :return: For each image any read showed a pull of, the latest pull time a read gave.
-    :raise CleanupError: if ECR doesn't return one of them.
-    """
-    pulls: Dict[str, datetime] = {}
-    for number in range(RECHECK_READS):
-        if number:
-            time.sleep(RECHECK_INTERVAL)
-        for chunk in _chunks(digests, BATCH_SIZE):
-            details = ecr.describe_images(
-                registryId=settings.registry_id,
-                repositoryName=settings.repository_name,
-                imageIds=[{"imageDigest": digest} for digest in chunk],
-            )["imageDetails"]
-            missing = sorted(set(chunk) - {detail["imageDigest"] for detail in details})
-            if missing:
-                raise CleanupError(f"ECR didn't return the images {missing}")
-            for detail in details:
-                moment = detail.get("lastRecordedPullTime")
-                digest = detail["imageDigest"]
-                if moment is not None and (
-                    digest not in pulls or moment > pulls[digest]
-                ):
-                    pulls[digest] = moment
-    return pulls
-
-
 def read_images(settings: Settings, ecr: Any) -> List[Dict[str, Any]]:
     """
     :param settings: The job's settings.
@@ -465,7 +732,8 @@ def read_manifests(
     settings: Settings, ecr: Any, details: Sequence[Mapping[str, Any]]
 ) -> Dict[str, Dict[str, Any]]:
     """
-    Read the manifest of every index, and of every image whose media type ECR didn't give.
+    Read the manifest of every ACTIVE index, and of every ACTIVE image whose media type ECR didn't give. ECR returns no
+    manifest of an image in the archive, or on its way back.
 
     :param settings: The job's settings.
     :param ecr: An ECR client.
@@ -476,7 +744,8 @@ def read_manifests(
     wanted = [
         detail["imageDigest"]
         for detail in details
-        if selection.needs_manifest(detail.get("imageManifestMediaType"))
+        if detail.get("imageStatus") == selection.ACTIVE
+        and selection.needs_manifest(detail.get("imageManifestMediaType"))
     ]
     manifests: Dict[str, Dict[str, Any]] = {}
     for chunk in _chunks(wanted, BATCH_SIZE):
@@ -546,7 +815,7 @@ def read_coverage(settings: Settings, inspector: Any) -> List[Dict[str, Any]]:
 
 def execute(settings: Settings, ecr: Any, plan: Plan) -> Dict[str, Any]:
     """
-    Delete what the plan says, or in a dry run, only log it. Log one line per image, and one summary line.
+    Delete and archive what the plan says, or in a dry run, only log it. Log one line per image, and one summary line.
 
     :param settings: The job's settings.
     :param ecr: An ECR client.
@@ -554,48 +823,45 @@ def execute(settings: Settings, ecr: Any, plan: Plan) -> Dict[str, Any]:
     :return: The run's summary.
     :raise DeletionError: if a deletion fails. A ``delete_failed`` line names the image and the digests ECR deleted
         before the failure, as a deletion can't be undone.
+    :raise ArchiveError: if an archive fails. An ``archive_failed`` line names the image and the digests ECR archived.
     """
-    for verdict in plan.kept_vulnerable:
+    summary = plan.summary(settings)
+    remover = Remover(settings, ecr, plan.unread)
+    for verdict in plan.kept:
         _log(
             "kept", settings, dict(verdict.describe(), reasons=sorted(verdict.reasons))
         )
-    for deletion in plan.deletions:
+    for removal in plan.removals:
         if settings.dry_run:
-            _log("would_delete", settings, deletion.describe())
-            continue
-        deleted: List[str] = []
-        try:
-            for batch in deletion.batches:
-                deleted.extend(delete_images(settings, ecr, batch))
-        except DeletionError as error:
-            _log(
-                "delete_failed",
-                settings,
-                dict(
-                    deletion.describe(),
-                    deleted_digests=deleted + error.deleted,
-                    error=str(error),
-                ),
-            )
-            raise
-        _log("deleted", settings, deletion.describe())
+            _log(f"would_{removal.action}", settings, removal.describe())
+        elif not remover.remove(removal):
+            summary[f"{removal.action}d"] -= 1
     for verdict in plan.left_by_cap:
         _log("left_by_cap", settings, verdict.describe())
-    summary = plan.summary(settings)
     LOG.info(json.dumps({"summary": summary}, sort_keys=True))
     return summary
 
 
-def delete_images(settings: Settings, ecr: Any, digests: Sequence[str]) -> List[str]:
+def delete_images(
+    settings: Settings,
+    ecr: Any,
+    digests: Sequence[str],
+    unread: FrozenSet[str] = frozenset(),
+    held: Optional[Dict[str, List[str]]] = None,
+) -> List[str]:
     """
-    Delete images by digest. An image already gone counts as deleted.
+    Delete images by digest. An image already gone counts as deleted. One that only indexes in the archive reference
+    stays: the job can't read those indexes, so it learns that from ECR's refusal.
 
     :param settings: The job's settings.
     :param ecr: An ECR client.
     :param digests: The digests.
+    :param unread: The indexes in the archive.
+    :param held: Gets the images those indexes hold, each with the indexes ECR named.
     :return: The digests ECR deleted, as its answers name them.
-    :raise DeletionError: if ECR refuses to delete one, e.g. ImageReferencedByManifestList, or a call fails. It holds
-        the digests ECR deleted before: BatchDeleteImage deletes the rest of a batch when it refuses some.
+    :raise DeletionError: if ECR refuses to delete one for another reason, e.g. ImageReferencedByManifestList by an
+        ACTIVE index, or a call fails. It holds the digests ECR deleted before: BatchDeleteImage deletes the rest of a
+        batch when it refuses some.
     """
     deleted: List[str] = []
     for chunk in _chunks(digests, BATCH_SIZE):
@@ -611,11 +877,20 @@ def delete_images(settings: Settings, ecr: Any, digests: Sequence[str]) -> List[
             digest = image_id.get("imageDigest")
             if digest is not None and digest not in deleted:
                 deleted.append(digest)
-        refused = [
-            failure
-            for failure in response.get("failures", [])
-            if failure.get("failureCode") != "ImageNotFound"
-        ]
+        refused = []
+        for failure in response.get("failures", []):
+            if failure.get("failureCode") == "ImageNotFound":
+                continue
+            holders = _DIGESTS.findall(failure.get("failureReason") or "")
+            if (
+                held is not None
+                and failure.get("failureCode") == "ImageReferencedByManifestList"
+                and holders
+                and unread.issuperset(holders)
+            ):
+                held[failure["imageId"]["imageDigest"]] = holders
+                continue
+            refused.append(failure)
         if refused:
             raise DeletionError(f"ECR refused to delete: {refused}", deleted)
     return deleted

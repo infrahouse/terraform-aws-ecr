@@ -163,10 +163,16 @@ aws lambda invoke --function-name "$FUNCTION" --invocation-type Event /dev/null
 aws logs tail "/aws/lambda/$FUNCTION" --since 15m --format short
 ```
 
-When the `would_delete` lines name only images you can do without, set `vulnerable_image_cleanup_dry_run = false`.
+When the `would_delete` lines, and the `would_archive` lines if there are any, name only images you can do without, set
+`vulnerable_image_cleanup_dry_run = false`.
 A deletion can't be undone, so first put every tag that something pins in `retain_tags`. The
 [vulnerable-image-cleanup example](https://github.com/infrahouse/terraform-aws-ecr/tree/main/examples/vulnerable-image-cleanup)
 is a complete configuration.
+
+After that, two more inputs clear the images a deployed fix replaced within days:
+`enable_vulnerable_image_cleanup_min_age_newer_only` and `enable_vulnerable_image_cleanup_archive_superseded`. Turn them
+on in a dry run too, and read both kinds of lines again.
+See [Configuration](configuration.md#vulnerable-image-cleanup).
 
 - [Examples](examples.md): complete configurations for common cases
 - [Configuration](configuration.md): every input, and when to change it

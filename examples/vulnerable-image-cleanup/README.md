@@ -74,6 +74,13 @@ this repository, and each run deletes at most 10 images, the oldest first.
 
 **A deletion can't be undone.** Before you turn it on, put every tag that something pins in `retain_tags`.
 
+## Clear the Images a Fix Replaced
+
+The rollback candidates that a deployed fix replaced stay vulnerable until later deployments push them out. To have the
+job archive them, uncomment `enable_vulnerable_image_cleanup_archive_superseded` in `main.tf`, first while it runs dry,
+and read the `"action": "would_archive"` and the `"action": "would_delete"` lines: turning the dry run off turns both
+on. An archived image has no open findings, takes 18 to 25 minutes to restore, and is deleted after 90 days.
+
 ## Outputs
 
 | Name | Description |
