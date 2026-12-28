@@ -36,7 +36,6 @@ from tests.ecr_images import (
     Deadline,
     buildx_push,
     docker_login,
-    wait_for_findings,
 )
 from tests.test_vulnerable_image_cleanup_e2e import VULNERABLE_BASE, index_contents
 
@@ -489,15 +488,14 @@ class InspectorReader:
         self, digests: Sequence[str], timeout: float
     ) -> Dict[str, Set[str]]:
         """
-        Wait until Inspector shows the same vulnerabilities as ACTIVE on every image, on three reads in a row: it
-        reports an image's findings over a few minutes.
+        Wait until Inspector shows the same vulnerabilities as ACTIVE on every image, and at least one, on three reads
+        in a row: it reports an image's findings over a few minutes.
 
         :param digests: The platform images' digests.
         :param timeout: How long to wait, in seconds.
         :return: The ACTIVE findings' ARNs of the last of the three reads, by image. No image has none.
         :raise TimeoutError: if it doesn't in time.
         """
-        wait_for_findings(self._client, self._repository, digests, int(timeout))
         deadline = Deadline(timeout)
         previous: List[Set[str]] = []
         agreed = 0
