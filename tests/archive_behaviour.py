@@ -83,7 +83,27 @@ class Docker:
         :raise DockerError: if Docker doesn't pull it, or can't remove it.
         """
         with self._removing(lambda: self._remove_image(image)):
-            self._run("pull", "--platform", "linux/amd64", image)
+            self._pull(image)
+
+    def check_refused(self, image: str, reason: str) -> None:
+        """
+        Check that Docker can't pull an image. Only the pull itself may fail: if it succeeds, or if the cleanup after it
+        fails, the test does.
+
+        :param image: The image's reference.
+        :param reason: A regular expression that Docker's reason must match.
+        :raise DockerError: if what the pull left can't be removed.
+        """
+        with self._removing(lambda: self._remove_image(image)):
+            with pytest.raises(DockerError, match=reason):
+                self._pull(image)
+
+    def _pull(self, image: str) -> None:
+        """
+        :param image: The reference of the image to pull for linux/amd64.
+        :raise DockerError: if Docker doesn't pull it.
+        """
+        self._run("pull", "--platform", "linux/amd64", image)
 
     def _remove_image(self, image: str) -> None:
         """
@@ -688,8 +708,9 @@ class ArchiveScenario:
         for reference in (self.ARCHIVED_TAG, archived["index"], archived["platform"]):
             assert repository.pull_answers(reference) == self.REFUSED, reference
         # Docker's words depend on the host: ECR's own, or just "not found". A failed login has others.
-        with pytest.raises(DockerError, match="inaccessible state|not found"):
-            self._docker.pull(f"{repository.url}:{self.ARCHIVED_TAG}")
+        self._docker.check_refused(
+            f"{repository.url}:{self.ARCHIVED_TAG}", "inaccessible state|not found"
+        )
         self._docker.pull(f"{repository.url}:{self.KEPT_TAG}")
 
         inspector.wait_for_closed(
