@@ -41,6 +41,6 @@ module "ecr" {
   # Two rules that clear the images a deployed fix replaced within days. Uncomment them while it runs dry, and read the
   # would_delete and would_archive lines. The first: builds that a newer deployment passed over wait one day, not 7. The
   # second: a rollback candidate with a vulnerability that no image in use or retained has is archived.
-  # vulnerable_image_cleanup_min_age_newer_only = true
-  # vulnerable_image_cleanup_archive_superseded = true
+  # enable_vulnerable_image_cleanup_min_age_newer_only = true
+  # enable_vulnerable_image_cleanup_archive_superseded = true
 }

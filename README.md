@@ -125,8 +125,8 @@ N days loses every rollback candidate, the image that runs among them.
 
 ### Retained tags
 
-`retain_tags` lists image tags whose images are never expired. Use it
-for an image that something runs by tag outside the ECS service's
+`retain_tags` lists image tags whose ACTIVE images are never expired. Use
+it for an image that something runs by tag outside the ECS service's
 deployments, such as the image a scheduled or one-off task's task
 definition pins: the rollback candidate rules don't protect it, since
 it isn't the one deployed, and once it was deployed it carries a
@@ -457,26 +457,31 @@ for `vulnerable_image_cleanup_min_age_days`. Inspector keeps reporting
 them. Two rules, each off by default, clear them two to three days after
 the deployment: the soak, and the wait for the next daily run.
 
-**`vulnerable_image_cleanup_min_age_newer_only = true`.** The least age
+**`enable_vulnerable_image_cleanup_min_age_newer_only = true`.** The least age
 protects only an image pushed after the newest image that is in use or
 retained. An older one was passed over: it is protected for one day from
 its push. Every other protection stays.
 
-**`vulnerable_image_cleanup_archive_superseded = true`.** A rollback
+**`enable_vulnerable_image_cleanup_archive_superseded = true`.** A rollback
 candidate that the cleanup would keep is archived, not deleted, when it
 has a finding, at or above the least severity and with a fix, that no
-image in use or retained has: then its fix is deployed. The rule waits
-for the soak twice: the replaced image counts as in use through it, with
-its findings, and a finding counts once Inspector has reported it that
-long. An image with any other protection is kept: a retained one, one in
-use, or a recent one (a candidate younger than the least age waits for
-it, unless the first rule is on too).
+image in use or retained has: then its fix is deployed. The replaced
+image counts as in use through its soak, and so do its findings. An image
+with any other protection is kept: a retained one, one in use, or a
+recent one (a candidate younger than the least age waits for it, unless
+the first rule is on too).
 
 When the job doesn't know all the findings of the images in use or
 retained, it archives no candidate in that run, and the summary's
 `not_superseded_because` says why: no image is in use or retained, the
-use of an ACTIVE image is unknown, Inspector hasn't scanned one, or a retained
-image is itself in the archive.
+use of an ACTIVE image is unknown, Inspector hasn't scanned one, ECR
+doesn't list one of its manifests, or a retained image is itself in the
+archive.
+
+Inspector reports a new vulnerability image by image. A run in between,
+when a candidate has it and the image in use not yet, takes it for a
+fixed one, and archives a candidate too soon. The cap limits how many,
+and an archived image can be restored.
 
 An archived image:
 
@@ -489,27 +494,31 @@ An archived image:
   and archived images stay until someone deletes them;
 - is billed for 90 days, also when it is deleted before.
 
-To turn the rules on, set them while the cleanup runs dry, and read the
-`would_archive` lines. Each has the image's digests, its tags, and in
-`fixed_vulnerabilities` the findings that no image in use or retained
-has. When they name only images you can do without for half an hour, set
-`vulnerable_image_cleanup_dry_run = false`.
+To turn the rules on, set them while the cleanup runs dry, and read both
+kinds of lines: `would_archive`, with the image's digests, its tags, and
+in `fixed_vulnerabilities` the findings that no image in use or retained
+has; and `would_delete`, which the first rule adds to. Turning the dry
+run off turns both on. When the first name only images you can do without
+for half an hour, and the second only images you can do without for good,
+set `vulnerable_image_cleanup_dry_run = false`.
 
 #### Restore an archived image
 
 ECR restores the manifests first, then the index, and refuses any other
-order. The image's `archived` line in the log has the digests, the
-index's first:
+order: every manifest the index references must be ACTIVE. The image's
+`archived` line in the log has them: in `digests`, the index first, and
+in `kept_for_another_index`, those another index needed then. A later run
+may have archived the second kind with that other index, so look at the
+status of both:
 
 ```bash
 REPOSITORY=my-service
-# Every digest of the line but the first: the platform image and the attestation.
-aws ecr update-image-storage-class --repository-name "$REPOSITORY" \
-    --image-id imageDigest=sha256:<manifest> --target-storage-class STANDARD
-# Wait until each of them is ACTIVE, 9 to 16 minutes.
 aws ecr describe-images --repository-name "$REPOSITORY" --filter tagStatus=ANY,imageStatus=ANY \
     --query 'imageDetails[].[imageDigest,imageStatus]' --output text
-# Then the index, which takes as long again.
+# Every manifest of the line that is ARCHIVED, but the index: the platform image and the attestation.
+aws ecr update-image-storage-class --repository-name "$REPOSITORY" \
+    --image-id imageDigest=sha256:<manifest> --target-storage-class STANDARD
+# Look again until each of them is ACTIVE, 9 to 16 minutes. Then the index, which takes as long again.
 aws ecr update-image-storage-class --repository-name "$REPOSITORY" \
     --image-id imageDigest=sha256:<index> --target-storage-class STANDARD
 ```
@@ -525,7 +534,7 @@ The restored image keeps its tags and its push time. So:
   it. Put its tag in `retain_tags` before you restore it.
 
 The job leaves a restore alone at every step, also one that stopped
-halfway.
+halfway, and also when an ACTIVE index shares the restored manifest.
 
 ### Dry run, and turning deletion on
 
@@ -540,7 +549,8 @@ neither; its role has no `ecr:BatchDeleteImage` and no
   `inspector`, `ecr_pull_record` or `unknown`; and `never_pulled`), what
   in ECS and Lambda runs it (`in_use_by`: the cluster and service, or
   the task, or the function and version), and the CVE ids; for an
-  archive, `fixed_vulnerabilities` too;
+  archive, `fixed_vulnerabilities` too. One that was gone when the job
+  got to it is `"already_deleted"`, and doesn't count;
 - one line per vulnerable image kept, with the same facts and its
   `reasons`, one per image in the archive, with its `status`, and one
   per image the cap leaves for a later run (`"left_by_cap"`);
@@ -559,10 +569,14 @@ If a deletion fails part way, say ECR refuses a manifest or throttles
 past the retries, the run logs one `"delete_failed"` line naming the
 image, the digests ECR did delete (`deleted_digests`) and the error, and
 then fails, so the alarm fires with the trail in the log. A failed
-archive logs `"archive_failed"` with `archived_digests` the same way;
-the next run archives the rest.
+archive logs `"archive_failed"` with `archived_digests` the same way. The
+next run archives the image that has findings, if only the index was
+archived. An attestation has none and stays ACTIVE:
+[Troubleshooting](https://infrahouse.github.io/terraform-aws-ecr/troubleshooting/#an-archive-failed-part-way)
+says how to archive it.
 
-Read the dry runs' lines in the function's log group. When they name
+Read the dry runs' lines in the function's log group, those of the
+archive and those of the deletion. When they name
 only images you can do without, set `vulnerable_image_cleanup_dry_run =
 false`. Each run then deletes and archives at most
 `vulnerable_image_cleanup_max_deletions` images together (default 10),
@@ -659,6 +673,8 @@ Terraform 1.5 and AWS provider 5.11.
 
 | Name | Description | Type | Default | Required |
 |------|-------------|------|---------|:--------:|
+| <a name="input_enable_vulnerable_image_cleanup_archive_superseded"></a> [enable\_vulnerable\_image\_cleanup\_archive\_superseded](#input\_enable\_vulnerable\_image\_cleanup\_archive\_superseded) | Archives a rollback candidate once its fix is deployed: when it has a finding, at or above<br/>vulnerable\_image\_cleanup\_min\_severity with a fix available, that no image in use or retained has. The image<br/>a deployment replaced is in use through its soak, and so are its findings. When the use or the findings of an<br/>image that may count aren't known, no candidate is archived in that run: the summary's not\_superseded\_because<br/>says why.<br/>An archived image can't be pulled until it is restored, in 18 to 25 minutes, and Inspector closes its<br/>findings. Turned on, the lifecycle policy deletes every image in the archive after<br/>vulnerable\_image\_cleanup\_archive\_retain\_days, whoever archived it, retained tag or not.<br/>It archives the candidates the lifecycle policy keeps (rollback\_candidate\_retain\_count,<br/>rollback\_candidate\_retain\_days), and what an archive that stopped halfway left: a vulnerable manifest that no<br/>ACTIVE index references and an archived one may. Any other vulnerable image that nothing protects is deleted,<br/>as before.<br/>A dry run logs what it would archive, and what it would delete: read both, as turning the dry run off turns<br/>both on. Needs vulnerable\_image\_cleanup\_enabled; off by default. | `bool` | `false` | no |
+| <a name="input_enable_vulnerable_image_cleanup_min_age_newer_only"></a> [enable\_vulnerable\_image\_cleanup\_min\_age\_newer\_only](#input\_enable\_vulnerable\_image\_cleanup\_min\_age\_newer\_only) | The least age protects only an image pushed after the newest image that is in use or retained. An older one<br/>was passed over: it is protected for one day from its push, as ECR can take a day to show a first pull.<br/>Every other protection stays. With no image in use or retained, the least age protects as if this were false.<br/>Off by default. | `bool` | `false` | no |
 | <a name="input_environment"></a> [environment](#input\_environment) | Name of environment. | `string` | n/a | yes |
 | <a name="input_expire_count_tagged"></a> [expire\_count\_tagged](#input\_expire\_count\_tagged) | Keep no more tagged images than this. | `number` | `null` | no |
 | <a name="input_expire_count_untagged"></a> [expire\_count\_untagged](#input\_expire\_count\_untagged) | Keep no more untagged images than this. You can only specify `expire_days_untagged` or `expire_count_untagged`. | `number` | `null` | no |
@@ -666,7 +682,7 @@ Terraform 1.5 and AWS provider 5.11.
 | <a name="input_expire_days_untagged"></a> [expire\_days\_untagged](#input\_expire\_days\_untagged) | The amount of days after which an untagged image is deleted from the repository. You can only specify `expire_days_untagged` or `expire_count_untagged`. | `number` | `null` | no |
 | <a name="input_force_delete"></a> [force\_delete](#input\_force\_delete) | If true, will delete the repository even if it contains images. | `bool` | `false` | no |
 | <a name="input_repo_name"></a> [repo\_name](#input\_repo\_name) | Name of the repository. | `string` | n/a | yes |
-| <a name="input_retain_tags"></a> [retain\_tags](#input\_retain\_tags) | Image tags whose images the lifecycle policy never expires: for an image<br/>that something runs by tag outside the ECS service's deployments, such as<br/>the image a scheduled or one-off task pins. Each tag gets a rule of its<br/>own, at the highest priorities, that selects the one image carrying it, so<br/>no lower rule can expire that image: not the rollback candidate rules,<br/>even if the image was deployed once and carries a rollback candidate tag,<br/>nor the tagged-image rules. Exact tags, without wildcards.<br/><br/>The protection follows the tag: retain another tag, and the image of the<br/>old one falls to the other rules again. A retained image that is also a<br/>rollback candidate still counts toward rollback\_candidate\_retain\_count,<br/>so it takes one of those places while it is among the newest. | `list(string)` | `[]` | no |
+| <a name="input_retain_tags"></a> [retain\_tags](#input\_retain\_tags) | Image tags whose ACTIVE images the lifecycle policy never expires: for an image<br/>that something runs by tag outside the ECS service's deployments, such as<br/>the image a scheduled or one-off task pins. Each tag gets a rule of its<br/>own, at the highest priorities, that selects the one image carrying it, so<br/>no lower rule can expire that image: not the rollback candidate rules,<br/>even if the image was deployed once and carries a rollback candidate tag,<br/>nor the tagged-image rules. Exact tags, without wildcards.<br/><br/>The protection follows the tag: retain another tag, and the image of the<br/>old one falls to the other rules again. A retained image that is also a<br/>rollback candidate still counts toward rollback\_candidate\_retain\_count,<br/>so it takes one of those places while it is among the newest.<br/><br/>It doesn't reach into ECR's archive. The vulnerable image cleanup never<br/>archives a retained image, but with<br/>enable\_vulnerable\_image\_cleanup\_archive\_superseded the lifecycle policy<br/>deletes every image that is in the archive, whatever its tag, after<br/>vulnerable\_image\_cleanup\_archive\_retain\_days. | `list(string)` | `[]` | no |
 | <a name="input_rollback_candidate_retain_count"></a> [rollback\_candidate\_retain\_count](#input\_rollback\_candidate\_retain\_count) | Maximum number of rollback candidate images to keep. Only images<br/>tagged with the rollback\_candidate\_tag\_prefix are affected.<br/>Set to null (default) to disable count-based rollback candidate<br/>expiry.<br/><br/>When both rollback\_candidate\_retain\_count and<br/>rollback\_candidate\_retain\_days are set, each image is expired by<br/>at most one rule — the count-based rule (higher priority) takes<br/>precedence. For example, retain\_count=5 and retain\_days=90 means:<br/>keep the 5 most recent, AND expire any beyond that which are also<br/>older than 90 days.<br/>See: https://docs.aws.amazon.com/AmazonECR/latest/userguide/LifecyclePolicies.html | `number` | `null` | no |
 | <a name="input_rollback_candidate_retain_days"></a> [rollback\_candidate\_retain\_days](#input\_rollback\_candidate\_retain\_days) | Number of days to keep rollback candidate images. Only images<br/>tagged with the rollback\_candidate\_tag\_prefix are affected.<br/>Set to null (default) to disable age-based rollback candidate<br/>expiry.<br/><br/>This rule has lower priority than rollback\_candidate\_retain\_count.<br/>ECR lifecycle rules are evaluated simultaneously but each image<br/>is expired by at most one rule, with higher-priority rules taking<br/>precedence.<br/>See: https://docs.aws.amazon.com/AmazonECR/latest/userguide/LifecyclePolicies.html | `number` | `null` | no |
 | <a name="input_rollback_candidate_tag_prefix"></a> [rollback\_candidate\_tag\_prefix](#input\_rollback\_candidate\_tag\_prefix) | Tag prefix identifying rollback candidate images. Images tagged<br/>with this prefix (e.g., "deployed-at-2026-03-13T17-30-00Z") are<br/>treated as rollback candidates with separate retention rules.<br/>Used by the ECS module to tag images after successful deployment. | `string` | `"deployed-at-"` | no |
@@ -674,15 +690,13 @@ Terraform 1.5 and AWS provider 5.11.
 | <a name="input_tag_pattern_list"></a> [tag\_pattern\_list](#input\_tag\_pattern\_list) | List of tag wildcard patterns for tagged image lifecycle rules.<br/>Only tagged images matching at least one pattern will be expired.<br/>Supports wildcards, e.g. ["v*", "prod-*"] matches "v1.0", "prod-abc".<br/>At least one of tag\_pattern\_list or tag\_prefix\_list is required<br/>when expire\_days\_tagged or expire\_count\_tagged is set. | `list(string)` | `null` | no |
 | <a name="input_tag_prefix_list"></a> [tag\_prefix\_list](#input\_tag\_prefix\_list) | List of tag prefixes for tagged image lifecycle rules.<br/>Only tagged images whose tag starts with one of these prefixes<br/>will be expired, e.g. ["v", "release-"] matches "v1.0", "release-2026".<br/>At least one of tag\_pattern\_list or tag\_prefix\_list is required<br/>when expire\_days\_tagged or expire\_count\_tagged is set. | `list(string)` | `null` | no |
 | <a name="input_vulnerable_image_cleanup_alarm_emails"></a> [vulnerable\_image\_cleanup\_alarm\_emails](#input\_vulnerable\_image\_cleanup\_alarm\_emails) | Email addresses that get the cleanup Lambda's alarms, through terraform-aws-lambda-monitored. Required<br/>when the cleanup is on: a failed run alarms. AWS sends each address a confirmation email to accept. | `list(string)` | `[]` | no |
-| <a name="input_vulnerable_image_cleanup_archive_retain_days"></a> [vulnerable\_image\_cleanup\_archive\_retain\_days](#input\_vulnerable\_image\_cleanup\_archive\_retain\_days) | With vulnerable\_image\_cleanup\_archive\_superseded, the lifecycle policy deletes an image this many days after<br/>it was archived. At least 90, the least ECR takes; ECR bills an archived image for 90 days in any case. | `number` | `90` | no |
-| <a name="input_vulnerable_image_cleanup_archive_superseded"></a> [vulnerable\_image\_cleanup\_archive\_superseded](#input\_vulnerable\_image\_cleanup\_archive\_superseded) | Archives a rollback candidate once its fix is deployed: when it has a finding, at or above<br/>vulnerable\_image\_cleanup\_min\_severity with a fix available, that no image in use or retained has. The image<br/>a deployment replaced is in use through its soak, and so are its findings; a finding counts once Inspector<br/>has reported it for the soak. When the use or the findings of an image that may count aren't known, no<br/>candidate is archived in that run: the summary's not\_superseded\_because says why.<br/>An archived image can't be pulled until it is restored, in 18 to 25 minutes, and Inspector closes its<br/>findings. Turned on, the lifecycle policy deletes every image in the archive after<br/>vulnerable\_image\_cleanup\_archive\_retain\_days, whoever archived it, retained tag or not.<br/>Only the candidates the lifecycle policy keeps are archived (rollback\_candidate\_retain\_count,<br/>rollback\_candidate\_retain\_days); a vulnerable image that nothing protects is deleted, as before.<br/>A dry run logs what it would archive. Needs vulnerable\_image\_cleanup\_enabled; off by default. | `bool` | `false` | no |
-| <a name="input_vulnerable_image_cleanup_dry_run"></a> [vulnerable\_image\_cleanup\_dry\_run](#input\_vulnerable\_image\_cleanup\_dry\_run) | The cleanup only logs what it would delete or archive, and its role has neither ecr:BatchDeleteImage nor<br/>ecr:UpdateImageStorageClass. Set to false to delete, and with vulnerable\_image\_cleanup\_archive\_superseded, to<br/>archive: a deletion can't be undone. | `bool` | `true` | no |
-| <a name="input_vulnerable_image_cleanup_enabled"></a> [vulnerable\_image\_cleanup\_enabled](#input\_vulnerable\_image\_cleanup\_enabled) | Turns on the vulnerable image cleanup: a scheduled Lambda that deletes the images Amazon Inspector<br/>reports vulnerable, at or above vulnerable\_image\_cleanup\_min\_severity with a fix available, that nothing<br/>protects. An image is protected when it carries a tag in retain\_tags, is a rollback candidate the<br/>lifecycle policy keeps, is in use or was within the soak, was pushed within the least age, or when the<br/>job can't tell whether it is in use. It judges use from what ECS (running tasks, services' deployments)<br/>and Lambda (every function version) run in the repository's account and Region, from Inspector's in-use<br/>data and, without it, from ECR's pull record: an image pushed from 2022-03-03 whose platform images ECR<br/>never recorded a pull of was never run, so it isn't in use; an older one without a pull record is kept.<br/>One last pulled before the soak that nothing in ECS or Lambda runs isn't in use when neither the<br/>repository's nor the registry's policy lets anyone outside the account pull, and is kept otherwise. It<br/>doesn't see EKS, Docker run on EC2, an ECS task outside a service unless it is running, CodeBuild, App<br/>Runner, AWS Batch, SageMaker or other Regions, and ECR refreshes the pull time at least once every 24<br/>hours: put every tag something pins in retain\_tags. An image index is deleted with the manifests it<br/>references.<br/>Turned on, it runs dry until vulnerable\_image\_cleanup\_dry\_run is false. A deletion can't be undone.<br/>Off by default: false creates nothing. | `bool` | `false` | no |
+| <a name="input_vulnerable_image_cleanup_archive_retain_days"></a> [vulnerable\_image\_cleanup\_archive\_retain\_days](#input\_vulnerable\_image\_cleanup\_archive\_retain\_days) | With enable\_vulnerable\_image\_cleanup\_archive\_superseded, the lifecycle policy deletes an image this many days after<br/>it was archived. At least 90, the least ECR takes; ECR bills an archived image for 90 days in any case. | `number` | `90` | no |
+| <a name="input_vulnerable_image_cleanup_dry_run"></a> [vulnerable\_image\_cleanup\_dry\_run](#input\_vulnerable\_image\_cleanup\_dry\_run) | The cleanup only logs what it would delete or archive, and its role has neither ecr:BatchDeleteImage nor<br/>ecr:UpdateImageStorageClass. Set to false to delete, and with enable\_vulnerable\_image\_cleanup\_archive\_superseded, to<br/>archive: a deletion can't be undone. | `bool` | `true` | no |
+| <a name="input_vulnerable_image_cleanup_enabled"></a> [vulnerable\_image\_cleanup\_enabled](#input\_vulnerable\_image\_cleanup\_enabled) | Turns on the vulnerable image cleanup: a scheduled Lambda that deletes the images Amazon Inspector<br/>reports vulnerable, at or above vulnerable\_image\_cleanup\_min\_severity with a fix available, that nothing<br/>protects. An image is protected when it carries a tag in retain\_tags, is a rollback candidate the<br/>lifecycle policy keeps, is in use or was within the soak, was pushed, or restored from ECR's archive,<br/>within the least age, or when the job can't tell whether it is in use. It judges use from what ECS<br/>(running tasks, services' deployments) and Lambda (every function version) run in the repository's<br/>account and Region, from Inspector's in-use data and, without it, from ECR's pull record: an image<br/>pushed from 2022-03-03 whose platform images ECR never recorded a pull of was never run, so it isn't in<br/>use; an older one without a pull record is kept. One last pulled before the soak that nothing in ECS or<br/>Lambda runs isn't in use when neither the repository's nor the registry's policy lets anyone outside<br/>the account pull, and is kept otherwise. It doesn't see EKS, Docker run on EC2, an ECS task outside a<br/>service unless it is running, CodeBuild, App Runner, AWS Batch, SageMaker or other Regions, and ECR<br/>refreshes the pull time at least once every 24 hours: put every tag something pins in retain\_tags. An<br/>image index is deleted with the manifests it references.<br/>Turned on, it runs dry until vulnerable\_image\_cleanup\_dry\_run is false. A deletion can't be undone.<br/>Off by default: false creates nothing. | `bool` | `false` | no |
 | <a name="input_vulnerable_image_cleanup_max_deletions"></a> [vulnerable\_image\_cleanup\_max\_deletions](#input\_vulnerable\_image\_cleanup\_max\_deletions) | The most images the cleanup deletes and archives in a run: an archived image counts like a deleted one. An<br/>image index with the manifests it references counts as one image. The oldest go first; the rest wait for the<br/>next run. | `number` | `10` | no |
-| <a name="input_vulnerable_image_cleanup_min_age_days"></a> [vulnerable\_image\_cleanup\_min\_age\_days](#input\_vulnerable\_image\_cleanup\_min\_age\_days) | An image pushed within this many days is protected, so an image waiting for its pin isn't deleted. So is one<br/>restored from ECR's archive within this many days: its push time doesn't change.<br/>vulnerable\_image\_cleanup\_min\_age\_newer\_only shortens the first, not the second. | `number` | `7` | no |
-| <a name="input_vulnerable_image_cleanup_min_age_newer_only"></a> [vulnerable\_image\_cleanup\_min\_age\_newer\_only](#input\_vulnerable\_image\_cleanup\_min\_age\_newer\_only) | The least age protects only an image pushed after the newest image that is in use or retained. An older one<br/>was passed over: it is protected for one day from its push, as ECR can take a day to show a first pull.<br/>Every other protection stays. With no image in use or retained, the least age protects as if this were false.<br/>Off by default. | `bool` | `false` | no |
+| <a name="input_vulnerable_image_cleanup_min_age_days"></a> [vulnerable\_image\_cleanup\_min\_age\_days](#input\_vulnerable\_image\_cleanup\_min\_age\_days) | An image pushed within this many days is protected, so an image waiting for its pin isn't deleted. So is one<br/>restored from ECR's archive within this many days: its push time doesn't change.<br/>enable\_vulnerable\_image\_cleanup\_min\_age\_newer\_only shortens the first, not the second. | `number` | `7` | no |
 | <a name="input_vulnerable_image_cleanup_min_severity"></a> [vulnerable\_image\_cleanup\_min\_severity](#input\_vulnerable\_image\_cleanup\_min\_severity) | The least Inspector severity that makes an image vulnerable: CRITICAL, HIGH, MEDIUM or LOW. Only ACTIVE<br/>findings with a fix available count. | `string` | `"HIGH"` | no |
-| <a name="input_vulnerable_image_cleanup_protect_rollback_candidates"></a> [vulnerable\_image\_cleanup\_protect\_rollback\_candidates](#input\_vulnerable\_image\_cleanup\_protect\_rollback\_candidates) | Protects the rollback candidates the lifecycle policy keeps (rollback\_candidate\_retain\_count and<br/>rollback\_candidate\_retain\_days) even when they are vulnerable, so a rollback can go to them until they<br/>rotate out. Set to false to delete a vulnerable rollback candidate once nothing else protects it, so a<br/>rollback can only go to an image without such findings. | `bool` | `true` | no |
+| <a name="input_vulnerable_image_cleanup_protect_rollback_candidates"></a> [vulnerable\_image\_cleanup\_protect\_rollback\_candidates](#input\_vulnerable\_image\_cleanup\_protect\_rollback\_candidates) | Protects the rollback candidates the lifecycle policy keeps (rollback\_candidate\_retain\_count and<br/>rollback\_candidate\_retain\_days) even when they are vulnerable, so a rollback can go to them until they<br/>rotate out, or until enable\_vulnerable\_image\_cleanup\_archive\_superseded archives them. Set to false to<br/>delete a vulnerable rollback candidate once nothing else protects it, so a rollback can only go to an<br/>image without such findings. | `bool` | `true` | no |
 | <a name="input_vulnerable_image_cleanup_schedule"></a> [vulnerable\_image\_cleanup\_schedule](#input\_vulnerable\_image\_cleanup\_schedule) | When the cleanup runs: an EventBridge schedule expression, rate(...) or cron(...).<br/>See https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-scheduled-rule-pattern.html | `string` | `"rate(1 day)"` | no |
 | <a name="input_vulnerable_image_cleanup_soak_days"></a> [vulnerable\_image\_cleanup\_soak\_days](#input\_vulnerable\_image\_cleanup\_soak\_days) | An image in use, or used within this many days by Inspector's lastInUseAt, is protected, and so is one whose<br/>platform image or single manifest ECR's lastRecordedPullTime says was pulled within this many days. Without<br/>Inspector's in-use data, one pulled earlier that nothing in ECS or Lambda runs isn't in use when neither the<br/>repository's nor the registry's policy lets anyone outside the account pull; otherwise it is kept, as a task in<br/>another account that pulled it then may still run it. One never pulled was never run, and isn't in use. An<br/>index's own pull time doesn't count, as ECR records the job's own read of each index as a pull. ECR refreshes<br/>the pull time at least once every 24 hours, so a first pull within the last day may not show yet: put a tag<br/>something pins in retain\_tags rather than rely on a pull. | `number` | `2` | no |
 

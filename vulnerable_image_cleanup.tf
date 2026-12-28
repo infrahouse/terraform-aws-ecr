@@ -6,7 +6,7 @@
 locals {
   cleanup_enabled = var.vulnerable_image_cleanup_enabled
   # With the cleanup off, nothing is archived, so the lifecycle policy (policy.tf) gets no rule for the archive either.
-  archive_superseded = local.cleanup_enabled && var.vulnerable_image_cleanup_archive_superseded
+  archive_superseded = local.cleanup_enabled && var.enable_vulnerable_image_cleanup_archive_superseded
   # Lambda function names allow letters, digits, "-" and "_"; ECR repository names may also hold "/" and ".". The hash
   # keeps two repositories whose names sanitize alike apart. At most 40 + 1 + 6 + 13 = 60 of the 64 characters.
   cleanup_function_name = join("-", [
@@ -171,7 +171,7 @@ module "vulnerable_image_cleanup" {
     ROLLBACK_CANDIDATE_RETAIN_DAYS  = jsonencode(var.rollback_candidate_retain_days)
     },
     # Each only when it is on: a caller that turns on neither sees no change to its function's environment.
-    var.vulnerable_image_cleanup_min_age_newer_only ? { MIN_AGE_NEWER_ONLY = "true" } : {},
+    var.enable_vulnerable_image_cleanup_min_age_newer_only ? { MIN_AGE_NEWER_ONLY = "true" } : {},
     local.archive_superseded ? { ARCHIVE_SUPERSEDED = "true" } : {},
   )
 

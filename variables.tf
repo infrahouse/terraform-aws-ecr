@@ -102,7 +102,7 @@ variable "rollback_candidate_retain_days" {
 
 variable "retain_tags" {
   description = <<-EOT
-    Image tags whose images the lifecycle policy never expires: for an image
+    Image tags whose ACTIVE images the lifecycle policy never expires: for an image
     that something runs by tag outside the ECS service's deployments, such as
     the image a scheduled or one-off task pins. Each tag gets a rule of its
     own, at the highest priorities, that selects the one image carrying it, so
@@ -114,6 +114,12 @@ variable "retain_tags" {
     old one falls to the other rules again. A retained image that is also a
     rollback candidate still counts toward rollback_candidate_retain_count,
     so it takes one of those places while it is among the newest.
+
+    It doesn't reach into ECR's archive. The vulnerable image cleanup never
+    archives a retained image, but with
+    enable_vulnerable_image_cleanup_archive_superseded the lifecycle policy
+    deletes every image that is in the archive, whatever its tag, after
+    vulnerable_image_cleanup_archive_retain_days.
   EOT
   type        = list(string)
   default     = []
@@ -162,17 +168,17 @@ variable "vulnerable_image_cleanup_enabled" {
     Turns on the vulnerable image cleanup: a scheduled Lambda that deletes the images Amazon Inspector
     reports vulnerable, at or above vulnerable_image_cleanup_min_severity with a fix available, that nothing
     protects. An image is protected when it carries a tag in retain_tags, is a rollback candidate the
-    lifecycle policy keeps, is in use or was within the soak, was pushed within the least age, or when the
-    job can't tell whether it is in use. It judges use from what ECS (running tasks, services' deployments)
-    and Lambda (every function version) run in the repository's account and Region, from Inspector's in-use
-    data and, without it, from ECR's pull record: an image pushed from 2022-03-03 whose platform images ECR
-    never recorded a pull of was never run, so it isn't in use; an older one without a pull record is kept.
-    One last pulled before the soak that nothing in ECS or Lambda runs isn't in use when neither the
-    repository's nor the registry's policy lets anyone outside the account pull, and is kept otherwise. It
-    doesn't see EKS, Docker run on EC2, an ECS task outside a service unless it is running, CodeBuild, App
-    Runner, AWS Batch, SageMaker or other Regions, and ECR refreshes the pull time at least once every 24
-    hours: put every tag something pins in retain_tags. An image index is deleted with the manifests it
-    references.
+    lifecycle policy keeps, is in use or was within the soak, was pushed, or restored from ECR's archive,
+    within the least age, or when the job can't tell whether it is in use. It judges use from what ECS
+    (running tasks, services' deployments) and Lambda (every function version) run in the repository's
+    account and Region, from Inspector's in-use data and, without it, from ECR's pull record: an image
+    pushed from 2022-03-03 whose platform images ECR never recorded a pull of was never run, so it isn't in
+    use; an older one without a pull record is kept. One last pulled before the soak that nothing in ECS or
+    Lambda runs isn't in use when neither the repository's nor the registry's policy lets anyone outside
+    the account pull, and is kept otherwise. It doesn't see EKS, Docker run on EC2, an ECS task outside a
+    service unless it is running, CodeBuild, App Runner, AWS Batch, SageMaker or other Regions, and ECR
+    refreshes the pull time at least once every 24 hours: put every tag something pins in retain_tags. An
+    image index is deleted with the manifests it references.
     Turned on, it runs dry until vulnerable_image_cleanup_dry_run is false. A deletion can't be undone.
     Off by default: false creates nothing.
   EOT
@@ -184,7 +190,7 @@ variable "vulnerable_image_cleanup_enabled" {
 variable "vulnerable_image_cleanup_dry_run" {
   description = <<-EOT
     The cleanup only logs what it would delete or archive, and its role has neither ecr:BatchDeleteImage nor
-    ecr:UpdateImageStorageClass. Set to false to delete, and with vulnerable_image_cleanup_archive_superseded, to
+    ecr:UpdateImageStorageClass. Set to false to delete, and with enable_vulnerable_image_cleanup_archive_superseded, to
     archive: a deletion can't be undone.
   EOT
   type        = bool
@@ -242,7 +248,7 @@ variable "vulnerable_image_cleanup_min_age_days" {
   description = <<-EOT
     An image pushed within this many days is protected, so an image waiting for its pin isn't deleted. So is one
     restored from ECR's archive within this many days: its push time doesn't change.
-    vulnerable_image_cleanup_min_age_newer_only shortens the first, not the second.
+    enable_vulnerable_image_cleanup_min_age_newer_only shortens the first, not the second.
   EOT
   type        = number
   default     = 7
@@ -256,7 +262,7 @@ variable "vulnerable_image_cleanup_min_age_days" {
   }
 }
 
-variable "vulnerable_image_cleanup_min_age_newer_only" {
+variable "enable_vulnerable_image_cleanup_min_age_newer_only" {
   description = <<-EOT
     The least age protects only an image pushed after the newest image that is in use or retained. An older one
     was passed over: it is protected for one day from its push, as ECR can take a day to show a first pull.
@@ -295,27 +301,31 @@ variable "vulnerable_image_cleanup_protect_rollback_candidates" {
   description = <<-EOT
     Protects the rollback candidates the lifecycle policy keeps (rollback_candidate_retain_count and
     rollback_candidate_retain_days) even when they are vulnerable, so a rollback can go to them until they
-    rotate out. Set to false to delete a vulnerable rollback candidate once nothing else protects it, so a
-    rollback can only go to an image without such findings.
+    rotate out, or until enable_vulnerable_image_cleanup_archive_superseded archives them. Set to false to
+    delete a vulnerable rollback candidate once nothing else protects it, so a rollback can only go to an
+    image without such findings.
   EOT
   type        = bool
   default     = true
   nullable    = false
 }
 
-variable "vulnerable_image_cleanup_archive_superseded" {
+variable "enable_vulnerable_image_cleanup_archive_superseded" {
   description = <<-EOT
     Archives a rollback candidate once its fix is deployed: when it has a finding, at or above
     vulnerable_image_cleanup_min_severity with a fix available, that no image in use or retained has. The image
-    a deployment replaced is in use through its soak, and so are its findings; a finding counts once Inspector
-    has reported it for the soak. When the use or the findings of an image that may count aren't known, no
-    candidate is archived in that run: the summary's not_superseded_because says why.
+    a deployment replaced is in use through its soak, and so are its findings. When the use or the findings of an
+    image that may count aren't known, no candidate is archived in that run: the summary's not_superseded_because
+    says why.
     An archived image can't be pulled until it is restored, in 18 to 25 minutes, and Inspector closes its
     findings. Turned on, the lifecycle policy deletes every image in the archive after
     vulnerable_image_cleanup_archive_retain_days, whoever archived it, retained tag or not.
-    Only the candidates the lifecycle policy keeps are archived (rollback_candidate_retain_count,
-    rollback_candidate_retain_days); a vulnerable image that nothing protects is deleted, as before.
-    A dry run logs what it would archive. Needs vulnerable_image_cleanup_enabled; off by default.
+    It archives the candidates the lifecycle policy keeps (rollback_candidate_retain_count,
+    rollback_candidate_retain_days), and what an archive that stopped halfway left: a vulnerable manifest that no
+    ACTIVE index references and an archived one may. Any other vulnerable image that nothing protects is deleted,
+    as before.
+    A dry run logs what it would archive, and what it would delete: read both, as turning the dry run off turns
+    both on. Needs vulnerable_image_cleanup_enabled; off by default.
   EOT
   type        = bool
   default     = false
@@ -323,10 +333,12 @@ variable "vulnerable_image_cleanup_archive_superseded" {
 
   validation {
     condition = (
-      var.vulnerable_image_cleanup_archive_superseded ? var.vulnerable_image_cleanup_protect_rollback_candidates : true
+      var.enable_vulnerable_image_cleanup_archive_superseded
+      ? var.vulnerable_image_cleanup_protect_rollback_candidates
+      : true
     )
     error_message = <<-EOT
-      vulnerable_image_cleanup_archive_superseded archives the rollback candidates the cleanup protects. With
+      enable_vulnerable_image_cleanup_archive_superseded archives the rollback candidates the cleanup protects. With
       vulnerable_image_cleanup_protect_rollback_candidates false, it deletes them instead: set only one of the two.
     EOT
   }
@@ -334,7 +346,7 @@ variable "vulnerable_image_cleanup_archive_superseded" {
 
 variable "vulnerable_image_cleanup_archive_retain_days" {
   description = <<-EOT
-    With vulnerable_image_cleanup_archive_superseded, the lifecycle policy deletes an image this many days after
+    With enable_vulnerable_image_cleanup_archive_superseded, the lifecycle policy deletes an image this many days after
     it was archived. At least 90, the least ECR takes; ECR bills an archived image for 90 days in any case.
   EOT
   type        = number

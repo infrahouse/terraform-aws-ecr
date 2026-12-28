@@ -2,6 +2,8 @@
 # it on a copy of the module, without AWS: the repository's attributes are made up, the function's module isn't
 # planned, and the provider writes the policy documents by itself. The role's is read in the apply, as the repository is
 # new: the runs check its statements, which the plan has.
+#
+# The test puts a made-up account id in place of ACCOUNT_ID.
 
 provider "aws" {
   region                      = "us-west-2"
@@ -16,8 +18,8 @@ override_resource {
   target          = aws_ecr_repository.repo
   override_during = plan
   values = {
-    arn         = "arn:aws:ecr:us-west-2:111111111111:repository/test"
-    registry_id = "111111111111"
+    arn         = "arn:aws:ecr:us-west-2:ACCOUNT_ID:repository/test"
+    registry_id = "ACCOUNT_ID"
   }
 }
 
@@ -25,7 +27,7 @@ override_module {
   target = module.vulnerable_image_cleanup
   outputs = {
     lambda_function_name = "test"
-    lambda_function_arn  = "arn:aws:lambda:us-west-2:111111111111:function:test"
+    lambda_function_arn  = "arn:aws:lambda:us-west-2:ACCOUNT_ID:function:test"
   }
 }
 
@@ -60,7 +62,7 @@ run "rule_1_alone_changes_no_policy" {
   command = plan
 
   variables {
-    vulnerable_image_cleanup_min_age_newer_only = true
+    enable_vulnerable_image_cleanup_min_age_newer_only = true
   }
 
   assert {
@@ -79,7 +81,7 @@ run "rule_2" {
   command = plan
 
   variables {
-    vulnerable_image_cleanup_archive_superseded = true
+    enable_vulnerable_image_cleanup_archive_superseded = true
   }
 
   # The module's own rules, unchanged, and after them the archive's.
@@ -117,7 +119,7 @@ run "rule_2" {
         tolist(statement.resources),
       ))
       if strcontains(jsonencode(statement), "UpdateImageStorageClass")
-    ] == ["Allow ecr:UpdateImageStorageClass arn:aws:ecr:us-west-2:111111111111:repository/test"]
+    ] == ["Allow ecr:UpdateImageStorageClass arn:aws:ecr:us-west-2:ACCOUNT_ID:repository/test"]
     error_message = "Not the one action on this repository."
   }
 }
@@ -126,8 +128,8 @@ run "rule_2_in_a_dry_run" {
   command = plan
 
   variables {
-    vulnerable_image_cleanup_archive_superseded = true
-    vulnerable_image_cleanup_dry_run            = true
+    enable_vulnerable_image_cleanup_archive_superseded = true
+    vulnerable_image_cleanup_dry_run                   = true
   }
 
   assert {
@@ -147,9 +149,9 @@ run "rule_2_with_120_days_in_the_archive" {
   command = plan
 
   variables {
-    retain_tags                                  = []
-    vulnerable_image_cleanup_archive_superseded  = true
-    vulnerable_image_cleanup_archive_retain_days = 120
+    retain_tags                                        = []
+    enable_vulnerable_image_cleanup_archive_superseded = true
+    vulnerable_image_cleanup_archive_retain_days       = 120
   }
 
   assert {
@@ -164,8 +166,8 @@ run "rule_2_without_the_cleanup" {
   command = plan
 
   variables {
-    vulnerable_image_cleanup_enabled            = false
-    vulnerable_image_cleanup_archive_superseded = true
+    vulnerable_image_cleanup_enabled                   = false
+    enable_vulnerable_image_cleanup_archive_superseded = true
   }
 
   assert {
@@ -178,8 +180,8 @@ run "fewer_than_90_days_in_the_archive" {
   command = plan
 
   variables {
-    vulnerable_image_cleanup_archive_superseded  = true
-    vulnerable_image_cleanup_archive_retain_days = 89
+    enable_vulnerable_image_cleanup_archive_superseded = true
+    vulnerable_image_cleanup_archive_retain_days       = 89
   }
   expect_failures = [var.vulnerable_image_cleanup_archive_retain_days]
 }
@@ -197,8 +199,8 @@ run "rule_2_on_candidates_the_cleanup_does_not_protect" {
   command = plan
 
   variables {
-    vulnerable_image_cleanup_archive_superseded          = true
+    enable_vulnerable_image_cleanup_archive_superseded   = true
     vulnerable_image_cleanup_protect_rollback_candidates = false
   }
-  expect_failures = [var.vulnerable_image_cleanup_archive_superseded]
+  expect_failures = [var.enable_vulnerable_image_cleanup_archive_superseded]
 }

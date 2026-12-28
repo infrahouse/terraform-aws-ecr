@@ -10,8 +10,8 @@ module "ecr" {
   retain_tags                     = ["pinned"]
   rollback_candidate_retain_count = 2
 
-  vulnerable_image_cleanup_enabled            = true
-  vulnerable_image_cleanup_dry_run            = false
-  vulnerable_image_cleanup_archive_superseded = true
-  vulnerable_image_cleanup_alarm_emails       = ["devnull@infrahouse.com"]
+  vulnerable_image_cleanup_enabled                   = true
+  vulnerable_image_cleanup_dry_run                   = false
+  enable_vulnerable_image_cleanup_archive_superseded = true
+  vulnerable_image_cleanup_alarm_emails              = ["devnull@infrahouse.com"]
 }
