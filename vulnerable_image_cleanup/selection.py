@@ -1389,7 +1389,9 @@ class Baseline:
         unknown: List[str] = []
         deployed = False
         for verdict in verdicts:
-            if IN_USE_UNKNOWN in verdict.reasons:
+            # Nothing can start from an image in the archive, and the job archives none whose use it doesn't know. But
+            # Inspector may give no in-use data for one, so what the rule archived would stop the rule.
+            if IN_USE_UNKNOWN in verdict.reasons and verdict.status == ACTIVE:
                 unknown.append(f"{verdict.unit.root}: its use is unknown")
             if not verdict.is_deployed:
                 continue

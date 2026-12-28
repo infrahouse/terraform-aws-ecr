@@ -539,6 +539,23 @@ def test_an_image_of_unknown_use_supersedes_none():
     assert unknown["index"] in why
 
 
+@pytest.mark.parametrize("status", ARCHIVED_STATUSES)
+def test_an_archived_image_of_unknown_use_does_not_stop_the_rule(status, caplog):
+    # What the rule archived was pulled when it was deployed. Another account may pull, and Inspector gives no in-use
+    # data for an image in the archive, so its use reads as unknown for as long as it stays there.
+    repo = Repo()
+    repo.allow(pull_statement({"AWS": f"arn:aws:iam::{OTHER_ACCOUNT}:root"}))
+    image = running(repo)
+    archived = repo.manifest("archived", pushed=30, pulled=25, status=status)
+    made = candidate(repo)
+    summary = repo.run(deployed=[image["platform"]], archives=archives(made), **ARCHIVE)
+    assert summary["not_superseded_because"] == []
+    assert summary["archived"] == 1
+    (kept,) = lines_of(caplog, "kept")
+    assert kept["digests"] == [archived]
+    assert kept["reasons"] == ["in_use_unknown", "not_active"]
+
+
 def test_a_retained_image_in_the_archive_supersedes_none():
     # Inspector closed its findings, so what it holds isn't known.
     repo = Repo()

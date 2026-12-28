@@ -119,8 +119,10 @@ The rules, which must stay right:
   (`read_vulnerabilities`: any severity and fix, suppressed too), before
   deciding and again after `recheck`, as one ListFindings answer may miss
   some; every read counts. None is superseded when nothing is in use or
-  retained, any unit's use is unknown, or a runnable manifest of such a
-  unit isn't scanned (`SCANNED`) or its findings weren't read.
+  retained, any ACTIVE unit's use is unknown (an archived one's doesn't
+  count: Inspector may give no in-use data for it, and the rule would
+  stop itself), or a runnable manifest of a unit in use or retained
+  isn't scanned (`SCANNED`) or its findings weren't read.
 - Archived images: ECR returns no manifest of one that isn't ACTIVE
   (BatchGetImage answers `ImageInaccessible`), so only ACTIVE ones are
   read; the others are kept, and logged. `Repository.unread` holds the

@@ -475,7 +475,7 @@ it, unless the first rule is on too).
 When the job doesn't know all the findings of the images in use or
 retained, it archives no candidate in that run, and the summary's
 `not_superseded_because` says why: no image is in use or retained, the
-use of an image is unknown, Inspector hasn't scanned one, or a retained
+use of an ACTIVE image is unknown, Inspector hasn't scanned one, or a retained
 image is itself in the archive.
 
 An archived image:

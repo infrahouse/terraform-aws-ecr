@@ -351,9 +351,9 @@ Two waits, each as long as `vulnerable_image_cleanup_soak_days`:
   image by image: in between, it would look like one that only the candidates have.
 
 The rule fails closed. No candidate is superseded in a run when no image is in use or retained, when the use of any
-image is unknown, or when the findings of an image in use or retained aren't all known: Inspector has no coverage record
-of one of its platform images, its scan isn't `ACTIVE` with the reason `SUCCESSFUL`, the image is in the archive, or it
-came into use during the run. The summary's `not_superseded_because` gives the first ten of these.
+ACTIVE image is unknown, or when the findings of an image in use or retained aren't all known: Inspector has no
+coverage record of one of its platform images, its scan isn't `ACTIVE` with the reason `SUCCESSFUL`, the image is in
+the archive, or it came into use during the run. The summary's `not_superseded_because` gives the first ten of these.
 
 ### The Archive
 
