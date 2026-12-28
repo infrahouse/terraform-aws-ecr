@@ -9,7 +9,7 @@ test gave no answer for, such as an archive in a dry run or a BatchGetImage of a
 
 import json
 from datetime import datetime
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from unittest import mock
 
 import pytest
@@ -2170,6 +2170,57 @@ def test_an_archive_that_fails_names_the_digests_it_archived(
     assert line["digests"] == ArchiveRepo.archives(old)
     assert line["archived_digests"] == [old["index"], old["attestation"]]
     assert "ThrottlingException" in line["error"]
+
+
+@pytest.mark.parametrize("action", ["archive", "delete"])
+def test_a_run_stopped_between_two_writes_has_logged_its_reads_again(
+    action: str, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Lambda stops a run that times out, and the run can't log that. The docs say that one without a ``recheck`` line
+    changed nothing, and that with one the statuses in ECR tell.
+
+    :param action: What the run does with the image: ``archive`` or ``delete``.
+    :param caplog: The run's log.
+    :param monkeypatch: Stops the run after ECR took the first call.
+    """
+
+    class Stopped(BaseException):
+        """Lambda stopped the run: nothing in it can catch this."""
+
+    def stop_after(write: Callable[..., Any]) -> Callable[..., Any]:
+        """
+        :param write: What makes one call to ECR.
+        :return: The same, and then the run stops.
+        """
+
+        def stopped(*args: Any) -> None:
+            write(*args)
+            raise Stopped
+
+        return stopped
+
+    repo = ArchiveRepo()
+    image = repo.running()
+    if action == "archive":
+        old = repo.candidate()
+    else:
+        old = vulnerable_index(repo, "old", tags=["abc"], pushed=20)
+    for owner, name in (
+        (cleanup.Remover, "_archive_image"),
+        (cleanup, "delete_images"),
+    ):
+        monkeypatch.setattr(owner, name, stop_after(getattr(owner, name)))
+    with caplog.at_level("INFO"), pytest.raises(Stopped):
+        repo.run(
+            deletions=deletes(old) if action == "delete" else [],
+            archives=ArchiveRepo.archives(old) if action == "archive" else [],
+            deployed=[image["platform"]] if action == "archive" else [],
+            **(ARCHIVE if action == "archive" else {}),
+        )
+    (line,) = logged(caplog)
+    assert line["action"] == "recheck"
+    assert line["read_again"] == [old["platform"]]
 
 
 @pytest.mark.parametrize("gone", ["index", "attestation", "platform"])

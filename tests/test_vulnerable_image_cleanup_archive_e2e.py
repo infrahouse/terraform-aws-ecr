@@ -330,8 +330,8 @@ def test_a_superseded_candidate_is_archived(
         assert summary["candidates"] == 0
         assert repository.statuses(after) == after
 
-        # 6. What the docs say to do before a caller goes back to a version without the rule: ECR deletes an archived
-        # index, and then what it references.
+        # 6. A caller who goes back to a version without the rule deletes the archived index first. ECR takes that, and
+        # then the archived platform image too.
         for digest in (candidate["index"], candidate["platform"]):
             response = repository.ecr.batch_delete_image(
                 repositoryName=repository.name, imageIds=[{"imageDigest": digest}]
