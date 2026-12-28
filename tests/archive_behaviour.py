@@ -418,6 +418,39 @@ class ArchiveRepository:
                 return
             deadline.sleep(10)
 
+    def wait_for_refusal(
+        self,
+        reference: str,
+        served: Tuple[int, str, List[str]],
+        refused: Tuple[int, str, List[str]],
+        timeout: float,
+    ) -> None:
+        """
+        Wait until both ways to ask for a manifest refuse an archived one. The registry has still returned one after
+        UpdateImageStorageClass, DescribeImages and BatchGetImage all said that it was archived.
+
+        :param reference: A tag or a digest.
+        :param served: What :meth:`pull_answers` gives for an ACTIVE image: each way may still answer so until then.
+        :param refused: What it gives for an archived one.
+        :param timeout: How long to wait, in seconds.
+        :raise ValueError: if the registry or BatchGetImage answers in neither way.
+        :raise TimeoutError: if they don't both refuse in time, with their last answer.
+        """
+        deadline = Deadline(timeout)
+        while True:
+            seen = self.pull_answers(reference)
+            if seen[:2] not in (served[:2], refused[:2]) or seen[2] not in (
+                served[2],
+                refused[2],
+            ):
+                raise ValueError(
+                    f"Pull {reference}: {seen}, neither {served} nor {refused}"
+                )
+            deadline.check(f"waiting for {reference} to be refused: {seen}")
+            if seen == refused:
+                return
+            deadline.sleep(5)
+
 
 class InspectorReader:
     """
@@ -616,6 +649,8 @@ class ArchiveScenario:
     KEPT_TAG = "deployed-at-2"
     # DescribeImages has shown an archived image as ARCHIVED at once.
     ARCHIVE_TIMEOUT = 120
+    # The registry has refused an archived image at once, and once still returned it a second after the archive.
+    REFUSAL_TIMEOUT = 300
     # For one step: the manifests, then the index. AWS says up to 20 minutes. In the test account it took 9 to 16.
     RESTORE_TIMEOUT = 2400
     # Inspector has closed an archived image's findings, and reported a new image's, within a few minutes.
@@ -730,11 +765,16 @@ class ArchiveScenario:
         assert repository.describe_unfiltered() == set(kept.values())
 
         for reference in (self.ARCHIVED_TAG, archived["index"], archived["platform"]):
-            assert repository.pull_answers(reference) == self.REFUSED, reference
+            repository.wait_for_refusal(
+                reference, self.PULLED, self.REFUSED, self.REFUSAL_TIMEOUT
+            )
         # Docker's words depend on the host: ECR's own, or just "not found". A failed login has others.
         self._docker.check_refused(
             f"{repository.url}:{self.ARCHIVED_TAG}", "inaccessible state|not found"
         )
+        # The registry still returns the other image, so it refuses the archived one for being archived.
+        for reference in (self.KEPT_TAG, kept["index"], kept["platform"]):
+            assert repository.pull_answers(reference) == self.PULLED, reference
         self._docker.pull(f"{repository.url}:{self.KEPT_TAG}")
 
         inspector.wait_for_closed(
