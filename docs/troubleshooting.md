@@ -275,7 +275,9 @@ delete it while that index is there. Its `kept` line lists the indexes in `may_b
 an archive or a restore stopped halfway, or someone restored a manifest that this image shares with an archived one:
 
 - **You want the archived image back.** Restore its index, as above. Its manifests must all be ACTIVE first.
-- **You don't.** Archive this image too, and its findings close. An index goes before its manifests:
+- **You don't, and nothing else needs this one.** No task, service or function runs it by its digest, as nothing can
+  pull it from the archive, and nobody is restoring an image that shares it. Archive this image too, and its findings
+  close. An index goes before its manifests:
 
     ```bash
     aws ecr update-image-storage-class --repository-name my-service --image-id imageDigest=sha256:<digest> \
@@ -296,13 +298,35 @@ delete it.
 
 `UpdateImageStorageClass failed`, or `ECR was asked to archive ..., and shows it as ...`. The `archive_failed` line has
 the image's `digests` in order, those ECR did archive (`archived_digests`) and those that were gone (`missing_digests`).
-The rest are ACTIVE. A run that [timed out](#a-run-timed-out) logs no such line: go by the statuses that ECR shows.
+The digest whose call failed may be in the archive all the same, when only ECR's answer got lost. So look up what every
+one of them is now:
 
-- **The image with the findings** is the last in `digests`. With the rule on, the next run archives it by itself.
+```bash
+aws ecr describe-images --repository-name my-service --filter tagStatus=ANY,imageStatus=ANY --output text --query \
+    'imageDetails[].[imagePushedAt,imageDigest,imageStatus,lastArchivedAt,lastActivatedAt,join(`,`,imageTags||`[]`)]'
+```
+
+An `ARCHIVED` index beside an ACTIVE manifest doesn't prove that an archive stopped. Someone may be restoring the image,
+manifests first, or another image may need that manifest. Take it for an archive that stopped only if all of this holds:
+
+- **The run archived the index:** it is in `archived_digests`. Without that, as after a run that
+  [timed out](#a-run-timed-out), its `lastArchivedAt` is within the time of the run.
+- **Nobody has restored any of it since:** the index and its manifests are not `ACTIVATING`, and no manifest has a
+  `lastActivatedAt` later than the index's `lastArchivedAt`. One that is ACTIVE and has a `lastArchivedAt`, but no
+  `lastActivatedAt` after it, was restored at a time that ECR doesn't give: you can't tell.
+- **Nothing else needs the manifest:** it has no tag of its own, it isn't in `kept_for_another_index`, no task, service
+  or function runs it by its digest, and no other index is `ACTIVATING` that may reference it. ECR itself refuses to
+  archive a manifest that an ACTIVE index references.
+
+If one of these doesn't hold, or you can't tell, archive nothing by hand.
+[An Image Is Kept as `in_archived_index`](#an-image-is-kept-as-in_archived_index) has the choices. If all of them hold:
+
+- **The image with the findings** is the last in `digests`. With the rule on, the next run judges it by the same times,
+  and archives it by itself if nothing protects it.
 - **The attestation**, `unknown/unknown` in the index, has no findings, so no run looks at it again. It stays ACTIVE,
-  and ECR refuses to delete it while the archived index is there. It does no harm, and is billed as any image. Archive
-  it with the command [above](#an-image-is-kept-as-in_archived_index). The same goes for another platform's image
-  without findings.
+  and ECR refuses to delete it while the archived index is there. It does no harm, and is billed as any image. You may
+  archive it with the command [above](#an-image-is-kept-as-in_archived_index). The same goes for another platform's
+  image without findings.
 - **To undo the archive instead**, restore what was archived, the index last, as
   [above](#restore-an-archived-image).
 
@@ -321,17 +345,14 @@ request ID.
   version of a container image function counts as in use: delete the versions nobody needs. Take tags that no longer
   matter out of `retain_tags`. Or turn the rule off: then the run doesn't read those findings.
 - **A `recheck` line: the run may have deleted or archived images, or a part of one.** An image's `deleted` or
-  `archived` line comes only when all of it is done, so without one you still don't know. Look at what is there now:
-
-    ```bash
-    aws ecr describe-images --repository-name my-service --filter tagStatus=ANY,imageStatus=ANY \
-        --query 'imageDetails[].[imagePushedAt,imageStatus,imageDigest,join(`,`,imageTags||`[]`)]' --output text | sort
-    ```
-
-    The line's `read_again` has the platform images of the candidates, and `dropped` the candidates that the run then
-    kept, by their index. A digest that isn't in the answer was deleted, and nothing brings it back. If only the index
-    is gone, its manifests are images of their own now. If the index is `ARCHIVED` and a manifest is ACTIVE, the archive
-    stopped halfway: [An Archive Failed Part Way](#an-archive-failed-part-way) says what to do.
+  `archived` line comes only when all of it is done, so without one you still don't know. Look at what is there now,
+  with the command [above](#an-archive-failed-part-way). The line's `read_again` has the platform images of the
+  candidates, and `dropped` the candidates that the run then kept, by their index:
+    - **A digest that isn't in the answer** was deleted, by the run or by something else, and nothing brings it back.
+      If only the index is gone, its manifests are images of their own now.
+    - **An index that is `ARCHIVED`, with a manifest that is ACTIVE,** may be an archive that the run left halfway, or a
+      restore that someone started. [Above](#an-archive-failed-part-way) is how to tell. Until you can, archive nothing
+      by hand.
 
 The next run reads the repository afresh and judges what is left. It may get further, or stop at another point, so look
 at its lines too.
@@ -428,7 +449,9 @@ references the manifest: one pushed during the run, for instance.
 
 The `delete_failed` line names the image, the digests ECR did delete (`deleted_digests`) and the error, and the run
 fails. A deletion can't be undone, so check `deleted_digests`: an index may be gone while its platform images stay,
-untagged. The next run reads the repository afresh and judges what is left.
+untagged. After `BatchDeleteImage failed`, the last call may have deleted more, when only ECR's answer got lost: look up
+what is there, with the command [above](#an-archive-failed-part-way). The next run reads the repository afresh and
+judges what is left.
 
 You get the same refusal when you delete a platform image by hand before its index. Delete the index first.
 
