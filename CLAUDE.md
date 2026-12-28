@@ -57,7 +57,7 @@ are defined in `locals.tf` and merged onto the ECR repository.
   `ecr:BatchDeleteImage` on it only when
   `vulnerable_image_cleanup_dry_run` is false;
   `ecr:UpdateImageStorageClass` on it only when that is false and
-  `vulnerable_image_cleanup_archive_superseded` is true;
+  `enable_vulnerable_image_cleanup_archive_superseded` is true;
   `inspector2:ListFindings`, `inspector2:ListCoverage` and
   `ecr:GetRegistryPolicy` on `*`. ECS and Lambda, read-only, in the
   repository's account and Region: `ecs:ListClusters`,
@@ -73,15 +73,16 @@ are defined in `locals.tf` and merged onto the ECR repository.
   `ARCHIVE_SUPERSEDED` only when they are on, so a caller with both off
   sees no change to the environment.
 - **vulnerable_image_cleanup/cleanup.py**: the handler and the AWS I/O:
-  reads ECR (every image, every index's manifest, the repository's and
-  the registry's policies), Inspector (findings, coverage), ECS (every
+  reads ECR (every image, every ACTIVE index's manifest, the
+  repository's and the registry's policies), Inspector (findings, coverage), ECS (every
   cluster's running tasks; every service's deployed task definitions,
   current deployment and service revisions, each service's in requests
   of their own, as ECS refuses a DescribeServiceDeployments or
   DescribeServiceRevisions request across services) and Lambda (every
   version of every container image function); decides; reads again
-  the candidates' pull records and the running tasks (`recheck`); then
-  deletes and archives or, dry, only logs.
+  the candidates' records, the running tasks (`recheck`) and last the
+  whole repository (`ImagesAgain`); judges again (`plan(earlier=...)`);
+  then deletes and archives (`Remover`) or, dry, only logs.
 - **vulnerable_image_cleanup/selection.py**: the rules, as pure Python
   over botocore-shaped answers: the view of what runs (`Runtime`,
   `RuntimeBuilder`) and the policies' gaps (`repository_policy_gaps`,
@@ -113,16 +114,19 @@ The rules, which must stay right:
   at or after the newest unit in use or retained; an older one keeps
   `PASSED_OVER_MIN_AGE`, a day. No other reason changes.
 - `archive_superseded` (opt-in): a unit whose only reason is
-  `rollback_candidate` is archived when Inspector has reported a
-  qualifying vulnerability on it for the soak that no unit in use or
-  retained has. Those units' findings are read by themselves
-  (`read_vulnerabilities`: any severity and fix, suppressed too), before
-  deciding and again after `recheck`, as one ListFindings answer may miss
-  some; every read counts. None is superseded when nothing is in use or
-  retained, any ACTIVE unit's use is unknown (an archived one's doesn't
-  count: Inspector may give no in-use data for it, and the rule would
-  stop itself), or a runnable manifest of a unit in use or retained
-  isn't scanned (`SCANNED`) or its findings weren't read.
+  `rollback_candidate` is archived when Inspector reports a qualifying
+  vulnerability on it that no unit in use or retained has. The soak is
+  part of "in use"; the finding has no clock of its own (review of PR
+  32). Those units' findings are read by themselves (`DeployedFindings`:
+  any severity and fix, suppressed too), before deciding and again after
+  `recheck`, as one ListFindings answer may miss some; every read counts.
+  None is superseded when nothing is in use or retained, any ACTIVE
+  unit's use is unknown (an archived one's doesn't count: Inspector may
+  give no in-use data for it, and the rule would stop itself), or a unit
+  in use or retained has a runnable manifest that isn't scanned
+  (`SCANNED`) or whose findings weren't read, or references a digest
+  DescribeImages didn't list (`Repository.unlisted`); nor a unit that
+  references such a digest itself.
 - Archived images: ECR returns no manifest of one that isn't ACTIVE
   (BatchGetImage answers `ImageInaccessible`), so only ACTIVE ones are
   read; the others are kept, and logged. `Repository.unread` holds the
@@ -130,9 +134,15 @@ The rules, which must stay right:
   references may belong to one pushed no earlier: never deleted. It is
   archived when the rule is on and only a stopped archive explains it
   (every such index ARCHIVED, neither in use nor retained, and the
-  manifest not restored since it was archived), after a second look at
-  the indexes' status; otherwise kept. A restore, even one left halfway,
-  is never undone.
+  manifest not restored since it was archived); otherwise kept. A
+  restore, even one left halfway, is never undone, nor by archiving an
+  ACTIVE index that shares the restored manifest
+  (`Rules._unfinished_restores`), unless that index was restored after
+  it. Archived once and ACTIVE without a later `lastActivatedAt`: its
+  restore's age is unknown, so it stays `restored`.
+- An `archived` line and the summary's count name only what ECR archived;
+  the digests that were gone are `missing_digests`, and a unit gone
+  altogether is `already_deleted`.
 - In use by ECS or Lambda (`use_judged_by` `ecs` or `lambda`, the
   uses in `in_use_by`): a running ECS task (any cluster; its
   `imageDigest`, the index's in production, or its reference); a
@@ -181,11 +191,16 @@ The rules, which must stay right:
   reads lost it, in runs of up to 18 s). So `decide` reads every
   candidate's runnable manifests again, the cap's leftovers included,
   `RECHECK_READS` (13) times, `RECHECK_INTERVAL` (10 s) apart, then the
-  running ECS tasks, and judges again with any newer pull and every
-  use either read of the tasks showed; that only adds protection, so
-  one round is enough. With the two rules a new use could remove some:
-  so `plan(earlier=...)` keeps the first plan's newest push time, and
-  supersedes only what that plan did. Dry runs read again too.
+  running ECS tasks, and last every image once more
+  (`ImagesAgain.read_all`: roots, attestations and archived indexes
+  too), and judges again. A pull, a tag, a time or a changed status that
+  any read showed counts, though a later one doesn't show it
+  (`Repository.with_details`); a candidate no longer listed is
+  `NOT_LISTED`, so kept. What the reads show must only protect: with
+  `plan(earlier=...)` a unit keeps every reason it had, is superseded
+  only if it was, and keeps the archived indexes that may hold it, so
+  every second-plan candidate is a first-plan one with the same action,
+  and one round is enough. Dry runs read again too.
 - Fail closed: any API error, failed page or unreadable manifest raises
   before a deletion, in the reads of the policy, ECS and Lambda too, and
   so does a task or service ECS lists but doesn't describe. ECR's `ImageReferencedByManifestList` or any other
@@ -198,6 +213,39 @@ The rules, which must stay right:
   same, with the manifests that no ACTIVE index references, those with
   findings last. Oldest first, up to
   `vulnerable_image_cleanup_max_deletions` of both together.
+
+What a caller does, which README.md and docs/ describe and must keep
+saying:
+
+- Inputs, all off or at their default until set:
+  `enable_vulnerable_image_cleanup_min_age_newer_only` (rule 1),
+  `enable_vulnerable_image_cleanup_archive_superseded` (rule 2; needs
+  `vulnerable_image_cleanup_protect_rollback_candidates` and one of
+  `rollback_candidate_retain_count` / `_days`), and
+  `vulnerable_image_cleanup_archive_retain_days` (90, the least ECR
+  takes; its lifecycle rule exists only with rule 2). Both rules need
+  `vulnerable_image_cleanup_enabled`.
+- To turn them on: set them while `vulnerable_image_cleanup_dry_run` is
+  true, read both the `would_archive` and the `would_delete` lines, and
+  `not_superseded_because` in the summary; then set the dry run to
+  false, which turns both actions on and gives the role
+  `ecr:BatchDeleteImage` and `ecr:UpdateImageStorageClass`.
+- To restore an archived image: every manifest its index references, the
+  platform images and the attestation, must be ACTIVE first, those of
+  the `archived` line's `kept_for_another_index` included, as a later
+  run may have archived them; then the index. ECR refuses another order.
+  18 to 25 minutes in all, 9 to 16 for each of the two steps.
+- After a restore, two things protect differently. The cleanup keeps the
+  image for the least age from `lastActivatedAt` (`restored`), whichever
+  rule is on. The lifecycle policy goes by the original push time: at
+  its next run, within a day, it deletes the image unless a tag in
+  `retain_tags` names it or it is among the newest rollback candidates.
+  So retain the tag first.
+- `retain_tags` protects ACTIVE images only: with rule 2 on, the
+  lifecycle deletes any archived image, whoever archived it.
+- An archive that stops after the index leaves ACTIVE manifests. The
+  next run archives the one with findings; an attestation has none and
+  stays ACTIVE until someone archives it.
 
 ## Build and Development Commands
 

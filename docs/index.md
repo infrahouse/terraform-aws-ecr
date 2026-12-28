@@ -62,7 +62,7 @@ with a role of this account looks like this account to the policies: put the tag
 - **Count- and age-based expiry** of tagged images, filtered by tag prefix or pattern, and of untagged images.
 - **Rollback candidate retention**: keep the newest N images, or those within N days, with the tag prefix that the
   InfraHouse [ECS module](https://github.com/infrahouse/terraform-aws-ecs) adds after a successful deployment.
-- **Retained tags**: exact tags whose images no other rule expires and the cleanup never deletes.
+- **Retained tags**: exact tags whose ACTIVE images no other rule expires, and the cleanup never deletes or archives.
 - **Vulnerable image cleanup**, off by default and dry when on: a scheduled Lambda, monitored by
   [terraform-aws-lambda-monitored](https://github.com/infrahouse/terraform-aws-lambda-monitored), with alarm emails
   and JSON logs of every decision.

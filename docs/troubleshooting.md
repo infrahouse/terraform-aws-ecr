@@ -82,8 +82,8 @@ The module checks its inputs at plan, and its error says what is wrong. The ones
 - `vulnerable_image_cleanup_min_severity must be CRITICAL, HIGH, MEDIUM or LOW, in capitals`.
 - `vulnerable_image_cleanup_archive_retain_days must be a whole number, at least 90`: ECR refuses a rule that deletes an
   archived image sooner.
-- `vulnerable_image_cleanup_archive_superseded archives the rollback candidates the cleanup protects`: it is on with
-  `vulnerable_image_cleanup_protect_rollback_candidates` off, which deletes them. Set only one of the two.
+- `enable_vulnerable_image_cleanup_archive_superseded archives the rollback candidates the cleanup protects`: it is on
+  with `vulnerable_image_cleanup_protect_rollback_candidates` off, which deletes them. Set only one of the two.
 
 ### `terraform apply` Fails While Building the Cleanup's Package
 
@@ -181,8 +181,9 @@ ECR's pull record misses some pulls:
 
 Put the tag that the running service or task uses in `retain_tags`. Do it before you turn deletion on: a deletion
 can't be undone. Before it decides, the cleanup reads the pull records of every candidate's platform images again, 13
-times over two minutes, then the running ECS tasks; the `recheck` line shows what it read, the newer pulls it found and
-the candidates it dropped, and `pulled_on_recheck` and `dropped_on_recheck` count them.
+times over two minutes, then the running ECS tasks, and last every image's tags and status once more. The `recheck` line
+shows whose pull records it read, the newer pulls it found and the candidates it dropped, and `pulled_on_recheck` and
+`dropped_on_recheck` count them. A dropped candidate's `kept` line says why.
 
 ### A Run Deletes Fewer Images Than It Could
 
@@ -192,19 +193,22 @@ run takes them.
 
 ### A Vulnerable Rollback Candidate Isn't Archived
 
-With `vulnerable_image_cleanup_archive_superseded` on, and the fix deployed:
+With `enable_vulnerable_image_cleanup_archive_superseded` on, and the fix deployed:
 
 - **The summary's `not_superseded_because` isn't empty.** The run couldn't compare the candidates with every image in
   use or retained, so it archived none. It lists the images and what is missing. Most often Inspector doesn't scan one
   of them: `Inspector's scan is INACTIVE/...` gives its reason, such as an unsupported operating system or a scan that
   expired. The retained image of a tool nobody rebuilds blocks the rule the same way: drop its tag from `retain_tags`,
-  or rebuild it. `its use is unknown` is [the case above](#an-image-is-kept-as-in_use_unknown).
+  or rebuild it. `its use is unknown` is [the case above](#an-image-is-kept-as-in_use_unknown). `it references ...,
+  which ECR's list of images doesn't have` is an index with a manifest missing: push that image again.
 - **Its `kept` line has another reason** beside `rollback_candidate`: `recent` for a week after its push, unless
-  `vulnerable_image_cleanup_min_age_newer_only` is on; `in_use` through the soak; `restored`.
+  `enable_vulnerable_image_cleanup_min_age_newer_only` is on; `in_use` through the soak; `restored`; or
+  [`in_archived_index`](#an-image-is-kept-as-in_archived_index).
 - **Its `fixed_vulnerabilities` is empty.** An image in use or retained has every one of its vulnerabilities too. The
   fix isn't deployed everywhere: look for an old image that a scheduled task pins, or a service that wasn't
   redeployed.
-- **`fixed_vulnerabilities` names some, and it is still kept.** Inspector has reported them for less than the soak.
+- **`fixed_vulnerabilities` names some, and `rollback_candidate` is its only reason.** ECR doesn't list a manifest that
+  its index references, so what uses it isn't known.
 
 ### Restore an Archived Image
 
@@ -213,15 +217,18 @@ takes 18 to 25 minutes.
 
 1. Put its tag in `retain_tags` and apply. Otherwise the lifecycle policy, which goes by its old push time, deletes the
    restored image at its next run, within a day, unless it is among the newest rollback candidates.
-2. Take its digests from its `archived` line: the index first, then its manifests. Without the line, list the archived
-   images. The one with the tag is the index, and its manifests have about the same push time:
+2. Take its manifests from its `archived` line: those in `digests`, the index first, and those in
+   `kept_for_another_index`, which another index needed then. A later run may have archived these with that other index,
+   and ECR refuses the index until every manifest it references is ACTIVE. Without the line, list the archived images.
+   The one with the tag is the index, and its manifests have about the same push time:
 
     ```bash
     aws ecr describe-images --repository-name my-service --filter tagStatus=ANY,imageStatus=ARCHIVED \
         --query 'imageDetails[].[imagePushedAt,imageDigest,join(`,`,imageTags||`[]`)]' --output text | sort
     ```
 
-3. Restore every manifest, the platform image and the attestation. ECR refuses the index before them:
+3. Restore every one of its manifests that this list has, the platform image and the attestation, but not the index
+   yet. One that isn't in the list is ACTIVE already:
 
     ```bash
     aws ecr update-image-storage-class --repository-name my-service --image-id imageDigest=sha256:<manifest> \
@@ -242,20 +249,41 @@ restore in progress alone. Inspector scans the image, and reports its findings a
 
 ### An Image Is Kept as `in_archived_index`
 
-The image is ACTIVE, no ACTIVE index references it, and an index in the archive may. ECR refuses to delete it while that
-index is there. Its `kept` line lists the indexes in `may_belong_to`, the likeliest first. Either an archive or a
-restore stopped halfway:
+The image is ACTIVE, or a manifest of it is, and an index in the archive may reference that manifest too. ECR refuses to
+delete it while that index is there. Its `kept` line lists the indexes in `may_belong_to`, the likeliest first. Either
+an archive or a restore stopped halfway, or someone restored a manifest that this image shares with an archived one:
 
-- **You want the image back.** Restore the index, as above. Its manifests must all be ACTIVE first.
-- **You don't.** Archive this image too, and its findings close:
+- **You want the archived image back.** Restore its index, as above. Its manifests must all be ACTIVE first.
+- **You don't.** Archive this image too, and its findings close. An index goes before its manifests:
 
     ```bash
     aws ecr update-image-storage-class --repository-name my-service --image-id imageDigest=sha256:<digest> \
         --target-storage-class ARCHIVE
     ```
 
-With `vulnerable_image_cleanup_archive_superseded` on, the cleanup finishes an archive that stopped by itself. It never
-undoes a restore, even one that was left halfway: this line comes back every run until you do one or the other.
+With `enable_vulnerable_image_cleanup_archive_superseded` on, the cleanup finishes an archive that stopped by itself. It
+never undoes a restore, even one that was left halfway: this line comes back every run until you do one or the other.
+
+### An Image Stays `restored` for Good
+
+`restored` holds for `vulnerable_image_cleanup_min_age_days` from the restore, `last_activated_at`. When ECR shows that
+a manifest was archived and is ACTIVE, and gives no time of a restore since, that can't be counted, and the cleanup
+keeps the image. Its `kept` line says so in `what_to_do`. To close its findings, archive it with the command above, or
+delete it.
+
+### An Archive Failed Part Way
+
+`UpdateImageStorageClass failed`, or `ECR was asked to archive ..., and shows it as ...`. The `archive_failed` line has
+the image's `digests` in order, those ECR did archive (`archived_digests`) and those that were gone (`missing_digests`).
+The rest are ACTIVE:
+
+- **The image with the findings** is the last in `digests`. With the rule on, the next run archives it by itself.
+- **The attestation**, `unknown/unknown` in the index, has no findings, so no run looks at it again. It stays ACTIVE,
+  and ECR refuses to delete it while the archived index is there. It does no harm, and is billed as any image. Archive
+  it with the command [above](#an-image-is-kept-as-in_archived_index). The same goes for another platform's image
+  without findings.
+- **To undo the archive instead**, restore what `archived_digests` lists, the index last, as
+  [above](#restore-an-archived-image).
 
 ### The Alarm Fired: A Run Failed
 
@@ -280,8 +308,8 @@ exception and its message:
 - **`botocore ... models ... without [...]: the package's boto3 is too old to judge.`** The function's package has a
   boto3 older than 1.41, which its `requirements.txt` asks for (`boto3 ~= 1.41`).
 - **`ECR refused to delete`, or `BatchDeleteImage failed`.** A deletion failed part way. See below.
-- **`UpdateImageStorageClass failed`, or `ECR was asked to archive ..., and shows it as ...`.** An archive failed part
-  way. The `archive_failed` line has the digests ECR did archive (`archived_digests`). The next run archives the rest.
+- **`UpdateImageStorageClass failed`, or `ECR was asked to archive ..., and shows it as ...`.**
+  [An archive failed part way](#an-archive-failed-part-way).
 
 ### `ImageReferencedByManifestList`
 

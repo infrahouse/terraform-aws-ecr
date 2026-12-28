@@ -101,9 +101,11 @@ candidate, the image that runs among them.
 |----------|---------|
 | `retain_tags` | `[]` |
 
-**`retain_tags`** lists exact image tags whose images no lifecycle rule expires, and the vulnerable image cleanup
-never deletes. Each tag gets a rule of its own at the first priorities, which selects the one image carrying the tag
-and keeps it.
+**`retain_tags`** lists exact image tags whose ACTIVE images no lifecycle rule expires, and the vulnerable image cleanup
+never deletes or archives. It doesn't reach into ECR's archive: with
+`enable_vulnerable_image_cleanup_archive_superseded`, the lifecycle policy deletes an archived image after
+`vulnerable_image_cleanup_archive_retain_days`, whatever its tag. Each tag gets a rule of its own at the first
+priorities, which selects the one image carrying the tag and keeps it.
 
 Use it for an image that something runs by tag outside the service's deployments: the image a scheduled or one-off
 task's task definition pins, or a production pin. The rollback rules don't protect such an image, since it isn't the
@@ -125,10 +127,10 @@ When to change: every time something starts to pin an image by tag. The default,
 | `vulnerable_image_cleanup_dry_run` | `true` |
 | `vulnerable_image_cleanup_min_severity` | `"HIGH"` |
 | `vulnerable_image_cleanup_min_age_days` | `7` |
-| `vulnerable_image_cleanup_min_age_newer_only` | `false` |
+| `enable_vulnerable_image_cleanup_min_age_newer_only` | `false` |
 | `vulnerable_image_cleanup_soak_days` | `2` |
 | `vulnerable_image_cleanup_protect_rollback_candidates` | `true` |
-| `vulnerable_image_cleanup_archive_superseded` | `false` |
+| `enable_vulnerable_image_cleanup_archive_superseded` | `false` |
 | `vulnerable_image_cleanup_archive_retain_days` | `90` |
 | `vulnerable_image_cleanup_max_deletions` | `10` |
 | `vulnerable_image_cleanup_schedule` | `"rate(1 day)"` |
@@ -155,10 +157,11 @@ delete more images; raise it to `CRITICAL` to delete only the worst.
 waiting for its deployment or its pin isn't deleted. Raise it when images wait longer than a week between push and
 use. It protects an image restored from the archive for as long, from the restore.
 
-**`vulnerable_image_cleanup_min_age_newer_only`** narrows the least age to the images pushed after the newest image that
-is in use or retained. An older one was passed over, and is protected for one day from its push. Set it to `true` when
-you deploy in the order you build, so that a vulnerable build nobody deployed goes a day after it was pushed, not a
-week. Leave it `false` when an older build may still wait for its deployment. Every other protection stays, and with
+**`enable_vulnerable_image_cleanup_min_age_newer_only`** narrows the least age to the images pushed after the newest
+image that is in use or retained. An older one was passed over, and is protected for one day from its push. Set it to
+`true` when you deploy in the order you build, so that a vulnerable build nobody deployed goes a day after it was
+pushed, not a week. Leave it `false` when an older build may still wait for its deployment. It adds `would_delete`
+lines: read them in a dry run first. Every other protection stays, and with
 no image in use or retained nothing changes.
 
 **`vulnerable_image_cleanup_soak_days`**, at least 1, decides for an image that Inspector reports not running now
@@ -173,13 +176,14 @@ starts weekly outside a service: between runs nothing runs it, and with the defa
 A tag in `retain_tags` is the safer fix.
 
 **`vulnerable_image_cleanup_protect_rollback_candidates`** protects the rollback candidates the lifecycle policy keeps,
-vulnerable or not, so a rollback can go to them until they rotate out. Set it to `false` to delete a vulnerable
+vulnerable or not, so a rollback can go to them until they rotate out, or until the rule below archives them. Set it to
+`false` to delete a vulnerable
 rollback candidate once nothing else protects it: a rollback can then only go to an image without such findings.
 
-**`vulnerable_image_cleanup_archive_superseded`** archives a rollback candidate once its fix is deployed, after the
-soak: when Inspector reports a vulnerability on it that no image in use or retained has. Its findings close, and a
-rollback to it takes a restore first, 18 to 25 minutes. See
-[Architecture](architecture.md#the-two-opt-in-rules) for when an image counts, and
+**`enable_vulnerable_image_cleanup_archive_superseded`** archives a rollback candidate once its fix is deployed and the
+replaced image's soak is over: when Inspector reports a vulnerability on it that no image in use or retained has. Its
+findings close, and a rollback to it takes a restore first, 18 to 25 minutes. It also finishes an archive that stopped
+halfway. See [Architecture](architecture.md#the-two-opt-in-rules) for when an image counts, and
 [Troubleshooting](troubleshooting.md#restore-an-archived-image) for the restore. It needs:
 
 - `vulnerable_image_cleanup_enabled`: with the cleanup off, it does nothing;
@@ -188,7 +192,8 @@ rollback to it takes a restore first, 18 to 25 minutes. See
 - `vulnerable_image_cleanup_protect_rollback_candidates`, on by default: with that off the cleanup deletes such a
   candidate, and `terraform plan` refuses the two together.
 
-To turn it on, set it while `vulnerable_image_cleanup_dry_run` is `true`, and read the `would_archive` lines. The plan
+To turn it on, set it while `vulnerable_image_cleanup_dry_run` is `true`, and read the `would_archive` lines, and the
+`would_delete` lines too: turning the dry run off turns both on. The plan
 replaces the lifecycle policy, which gets the rule below, and changes the function. Once the dry run is off, the plan
 gives the role `ecr:UpdateImageStorageClass` on this repository.
 
