@@ -214,6 +214,8 @@ class Repo:
         self.tasks_on_recheck: Optional[Dict[str, List[Dict[str, Any]]]] = None
         # Lambda: every function version, with its code.
         self.functions: List[Tuple[Dict[str, Any], Optional[Dict[str, Any]]]] = []
+        # What the later read of the findings of the images in use or retained shows.
+        self.findings_on_reread: List[Dict[str, Any]] = []
 
     # --- What ECS and Lambda run ---
 
@@ -456,6 +458,8 @@ class Repo:
         media_type: Optional[str] = OCI_MANIFEST,
         artifact: Optional[str] = "application/vnd.oci.image.config.v1+json",
         status: Optional[str] = "ACTIVE",
+        archived: Optional[float] = None,
+        activated: Optional[float] = None,
     ) -> str:
         """Add one manifest. Times are in days before NOW."""
         image_digest = digest(name)
@@ -475,6 +479,10 @@ class Repo:
             detail["artifactMediaType"] = artifact
         if status is not None:
             detail["imageStatus"] = status
+        if archived is not None:
+            detail["lastArchivedAt"] = days_ago(archived)
+        if activated is not None:
+            detail["lastActivatedAt"] = days_ago(activated)
         self.details.append(detail)
         return image_digest
 
@@ -546,6 +554,11 @@ class Repo:
         )
         return made
 
+    def update(self, image_digest: str, **fields: Any) -> None:
+        """Change what DescribeImages says of an image already added."""
+        (detail,) = [d for d in self.details if d["imageDigest"] == image_digest]
+        detail.update(fields)
+
     def vulnerable(
         self,
         image_digest: str,
@@ -556,6 +569,7 @@ class Repo:
         repository: str = REPOSITORY,
         in_use_count: Optional[int] = None,
         last_in_use: Optional[float] = None,
+        first_observed: float = 10,
     ) -> None:
         """Add a finding on a scanned image."""
         image = {
@@ -580,7 +594,7 @@ class Repo:
                 "title": f"{vulnerability} - zlib",
                 "remediation": {"recommendation": {"text": "None Provided"}},
                 "severity": severity,
-                "firstObservedAt": days_ago(10),
+                "firstObservedAt": days_ago(first_observed),
                 "lastObservedAt": days_ago(1),
                 "status": status,
                 "fixAvailable": fix,
@@ -607,6 +621,7 @@ class Repo:
         in_use_count: Optional[int] = 0,
         last_in_use: Optional[float] = 30,
         repository: str = REPOSITORY,
+        scan: Tuple[str, str] = ("ACTIVE", "SUCCESSFUL"),
     ) -> None:
         """Add a coverage record. None leaves the field out, as Inspector does for an image never seen in use."""
         metadata: Dict[str, Any] = {"tags": []}
@@ -620,7 +635,7 @@ class Repo:
                 "resourceId": f"arn:aws:ecr:{REGION}:{REGISTRY}:repository/{repository}/{image_digest}",
                 "accountId": REGISTRY,
                 "scanType": "PACKAGE",
-                "scanStatus": {"statusCode": "ACTIVE", "reason": "SUCCESSFUL"},
+                "scanStatus": {"statusCode": scan[0], "reason": scan[1]},
                 "resourceMetadata": {
                     "ecrRepository": {
                         "name": repository,
@@ -643,6 +658,12 @@ class Repo:
         throttled: Optional[int] = None,
         recheck: Optional[Sequence[str]] = None,
         recheck_pulls: Sequence[Dict[str, float]] = (),
+        referenced_by: Optional[Dict[str, Sequence[str]]] = None,
+        archives: Sequence[str] = (),
+        archive_error: Optional[Tuple[str, str]] = None,
+        deployed: Sequence[str] = (),
+        reread: bool = True,
+        halfway: Optional[Dict[str, Dict[str, Any]]] = None,
         **overrides: Any,
     ) -> Dict[str, Any]:
         """
@@ -655,6 +676,16 @@ class Repo:
         before NOW) it shows. An empty ``recheck`` says the run reads nothing again. None, for a test about something
         else, stands in for the reads again: they find nothing new, and the run must make them exactly when it has
         candidates.
+
+        ``archives`` are the images the run must archive, in order, after its deletions; any other archive fails the
+        test. ``archive_error`` is an image of them, and the error ECR gives for it: the run must archive none after.
+        ``referenced_by`` gives, for an image ECR refuses to delete, the indexes its answer names.
+
+        ``deployed`` are the images in use or retained whose findings the run must read, of any severity: once before
+        it decides, and when it has something to archive (``reread``), once more after the reads again.
+
+        ``halfway`` are the archived indexes the run must read again before it finishes an archive that stopped
+        halfway, each with what changed in DescribeImages' answer since the first read.
         """
         rechecked: List[List[str]] = []
 
@@ -666,6 +697,12 @@ class Repo:
 
         with Stubs() as stubs:
             self.stub_reads(stubs)
+            if deployed:
+                self.stub_findings_of(stubs.inspector, deployed, self.findings)
+                if reread:
+                    self.stub_findings_of(
+                        stubs.inspector, deployed, self.findings_on_reread
+                    )
             if recheck is None:
                 stand_in = mock.patch.object(cleanup, "recheck", found_nothing_new)
             else:
@@ -674,6 +711,8 @@ class Repo:
                     self.stub_recheck(stubs.ecr, recheck, recheck_pulls)
                     self.stub_tasks(stubs.ecs, self.tasks_on_recheck or self.tasks)
             ecr_stub = stubs.ecr
+            if halfway:
+                self.stub_halfway(ecr_stub, halfway)
             for number, batch in enumerate(deletions):
                 if number == throttled:
                     ecr_stub.add_client_error(
@@ -690,33 +729,137 @@ class Repo:
                     {
                         "imageId": {"imageDigest": image},
                         "failureCode": code,
-                        "failureReason": code,
+                        "failureReason": (
+                            "Requested image referenced by manifest list: "
+                            f"[{', '.join((referenced_by or {})[image])}]"
+                            if image in (referenced_by or {})
+                            else code
+                        ),
                     }
                     for image, code in (refused or {}).items()
                     if image in batch
                 ]
+                gone = [
+                    {"imageDigest": image}
+                    for image in batch
+                    if image not in (refused or {})
+                ]
                 ecr_stub.add_response(
                     "batch_delete_image",
-                    {
-                        "imageIds": [
-                            {"imageDigest": image}
-                            for image in batch
-                            if image not in (refused or {})
-                        ],
-                        "failures": failures,
-                    },
+                    # The Stubber takes no empty imageIds.
+                    dict({"imageIds": gone} if gone else {}, failures=failures),
                     {
                         "registryId": REGISTRY,
                         "repositoryName": REPOSITORY,
                         "imageIds": [{"imageDigest": image} for image in batch],
                     },
                 )
+            self.stub_archives(ecr_stub, archives, archive_error)
             with stand_in:
                 summary = cleanup.run(settings(**overrides), stubs.clients, NOW)
             stubs.assert_no_pending_responses()
         if recheck is None:
-            assert len(rechecked) == int(summary["candidates"] > 0), rechecked
+            # A candidate the reads after them dropped was one when they ran.
+            had_candidates = summary["candidates"] + summary["dropped_on_recheck"] > 0
+            assert len(rechecked) == int(had_candidates), rechecked
         return summary
+
+    @staticmethod
+    def stub_archives(
+        ecr_stub: Stubber,
+        digests: Sequence[str],
+        error: Optional[Tuple[str, str]] = None,
+    ) -> None:
+        """Answer UpdateImageStorageClass, one call an image, up to the one that fails."""
+        for image_digest in digests:
+            expected = {
+                "registryId": REGISTRY,
+                "repositoryName": REPOSITORY,
+                "imageId": {"imageDigest": image_digest},
+                "targetStorageClass": "ARCHIVE",
+            }
+            if error is not None and error[0] == image_digest:
+                ecr_stub.add_client_error(
+                    "update_image_storage_class",
+                    service_error_code=error[1],
+                    http_status_code=400,
+                    expected_params=expected,
+                )
+                if error[1] != "ImageNotFoundException":
+                    return
+                continue
+            ecr_stub.add_response(
+                "update_image_storage_class",
+                {
+                    "registryId": REGISTRY,
+                    "repositoryName": REPOSITORY,
+                    "imageId": {"imageDigest": image_digest},
+                    "imageStatus": "ARCHIVED",
+                },
+                expected,
+            )
+
+    def stub_halfway(
+        self, ecr_stub: Stubber, changes: Dict[str, Dict[str, Any]]
+    ) -> None:
+        """Answer the run's read again of the archived indexes, with what changed since the first."""
+        details = {detail["imageDigest"]: detail for detail in self.details}
+        ecr_stub.add_response(
+            "describe_images",
+            {
+                "imageDetails": [
+                    dict(details[image], **change) for image, change in changes.items()
+                ]
+            },
+            {
+                "registryId": REGISTRY,
+                "repositoryName": REPOSITORY,
+                "imageIds": [{"imageDigest": image} for image in changes],
+            },
+        )
+
+    @staticmethod
+    def stub_findings_of(
+        inspector_stub: Stubber,
+        digests: Sequence[str],
+        findings: Sequence[Dict[str, Any]],
+    ) -> None:
+        """Answer ListFindings on images by digest, ten at a time: any severity, with or without a fix."""
+        for start in range(0, len(digests), 10):
+            chunk = list(digests[start : start + 10])
+            inspector_stub.add_response(
+                "list_findings",
+                {
+                    "findings": [
+                        finding
+                        for finding in findings
+                        if finding["resources"][0]["details"]["awsEcrContainerImage"][
+                            "imageHash"
+                        ]
+                        in chunk
+                        and finding["status"] in ("ACTIVE", "SUPPRESSED")
+                    ]
+                },
+                {
+                    "filterCriteria": {
+                        "awsAccountId": [{"comparison": "EQUALS", "value": REGISTRY}],
+                        "ecrImageRepositoryName": [
+                            {"comparison": "EQUALS", "value": REPOSITORY}
+                        ],
+                        "resourceType": [
+                            {"comparison": "EQUALS", "value": "AWS_ECR_CONTAINER_IMAGE"}
+                        ],
+                        "findingStatus": [
+                            {"comparison": "EQUALS", "value": "ACTIVE"},
+                            {"comparison": "EQUALS", "value": "SUPPRESSED"},
+                        ],
+                        "ecrImageHash": [
+                            {"comparison": "EQUALS", "value": image} for image in chunk
+                        ],
+                    },
+                    "maxResults": 100,
+                },
+            )
 
     def stub_recheck(
         self,
@@ -937,7 +1080,9 @@ class Repo:
         wanted = [
             d["imageDigest"]
             for d in self.details
-            if selection.needs_manifest(d.get("imageManifestMediaType"))
+            # ECR refuses to return an image that isn't ACTIVE, so the run must not ask for one.
+            if d.get("imageStatus") == "ACTIVE"
+            and selection.needs_manifest(d.get("imageManifestMediaType"))
         ]
         if wanted:
             ecr_stub.add_response(
@@ -958,6 +1103,12 @@ class Repo:
                         for image in wanted
                     ],
                     "failures": [],
+                },
+                {
+                    "registryId": REGISTRY,
+                    "repositoryName": REPOSITORY,
+                    "imageIds": [{"imageDigest": image} for image in wanted],
+                    "acceptedMediaTypes": cleanup.ACCEPTED_MEDIA_TYPES,
                 },
             )
 

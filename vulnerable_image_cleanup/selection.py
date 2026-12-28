@@ -1,5 +1,5 @@
 """
-Decides which images the vulnerable image cleanup deletes.
+Decides which images the vulnerable image cleanup deletes, and which it archives.
 
 Nothing here calls AWS. The functions take the answers ECR, Inspector, ECS and Lambda give, shaped as botocore
 returns them, so the rules can be tested on their own.
@@ -10,8 +10,17 @@ An image is protected, and kept, when any of these hold:
 * it is a rollback candidate the lifecycle policy keeps (``policy.tf``);
 * it is in use, or was within the soak;
 * it was pushed within the least age;
-* it isn't ACTIVE (archived images are outside the lifecycle's rules too);
+* it was restored from the archive within the least age;
+* it isn't ACTIVE: it is in the archive, or on its way back;
+* an index in the archive may reference it, and the job may not or can't finish archiving it;
 * the job can't tell whether it is in use.
+
+Two rules, each off unless its setting is on, change that (:class:`Rules`):
+
+* ``min_age_newer_only``: the least age protects only an image newer than the newest one in use or retained. An older
+  one was passed over: it is protected for a day from its push.
+* ``archive_superseded``: a rollback candidate with a finding that no image in use or retained has is superseded, as
+  the fix is deployed. When nothing else protects it, it is archived, not deleted.
 
 The job judges use from what ECS and Lambda run, from Inspector's in-use data and from ECR's pull record. A unit is in
 use when a running ECS task, the task definition of an ECS service's deployment, or a Lambda function version names
@@ -20,7 +29,8 @@ manifest it fetched, so an image whose runnable manifests ECR never recorded a p
 the soak is not in use when the view is complete: ECS and Lambda were read in full, and the repository's policy lets
 no one outside the account pull, so nothing the job can't see runs it from another account.
 
-An image index and the manifests it references are judged, and deleted, as one image: a "unit".
+An image index and the manifests it references are judged, and deleted or archived, as one image: a "unit". ECR doesn't
+return the manifest of an index in the archive, so such an index is a unit of its own, and so is each manifest it holds.
 """
 
 from __future__ import annotations
@@ -57,6 +67,7 @@ ATTESTATION_REFERENCE_TYPE = "attestation-manifest"
 # Inspector's severities that the least severity may name, from the least to the most severe.
 SEVERITIES = ("LOW", "MEDIUM", "HIGH", "CRITICAL")
 ACTIVE = "ACTIVE"
+ARCHIVED = "ARCHIVED"
 
 RETAINED_TAG = "retained_tag"
 ROLLBACK_CANDIDATE = "rollback_candidate"
@@ -64,7 +75,34 @@ IN_USE = "in_use"
 IN_USE_UNKNOWN = "in_use_unknown"
 RECENT = "recent"
 NOT_ACTIVE = "not_active"
-REASONS = (RETAINED_TAG, ROLLBACK_CANDIDATE, IN_USE, IN_USE_UNKNOWN, RECENT, NOT_ACTIVE)
+RESTORED = "restored"
+IN_ARCHIVED_INDEX = "in_archived_index"
+REASONS = (
+    RETAINED_TAG,
+    ROLLBACK_CANDIDATE,
+    IN_USE,
+    IN_USE_UNKNOWN,
+    RECENT,
+    NOT_ACTIVE,
+    RESTORED,
+    IN_ARCHIVED_INDEX,
+)
+
+# What a run does with a unit.
+DELETE = "delete"
+ARCHIVE = "archive"
+# How long an image that a newer one in use or retained passed over is still protected from its push: ECR can take a
+# day to show a first pull.
+PASSED_OVER_MIN_AGE = timedelta(days=1)
+# The scan status, and its reason, of an image whose findings Inspector knows.
+SCANNED = ("ACTIVE", "SUCCESSFUL")
+# How many of the reasons why no candidate is superseded the summary spells out, and how many indexes a line names.
+MOST_LISTED = 10
+# What a log line says of an ACTIVE manifest that an index in the archive may reference.
+WHAT_TO_DO = (
+    "An index in may_belong_to, which isn't ACTIVE, may reference this image, so ECR wouldn't delete it. To use the "
+    "image, restore that index: its manifests first, then the index. To close its findings, archive this image too."
+)
 
 # How a unit's use was judged, as its log line says.
 JUDGED_BY_ECS = "ecs"
@@ -156,16 +194,18 @@ class Settings:
     :param registry_id: Its registry, the account id.
     :param region: Its Region: the job reads ECR, Inspector, ECS and Lambda there.
     :param repository_arn: Its ARN, which the registry's policy names it by.
-    :param dry_run: Log what would be deleted, and delete nothing.
+    :param dry_run: Log what would be deleted or archived, and do neither.
     :param min_severity: The least Inspector severity that makes an image vulnerable.
     :param min_age: An image pushed within this is protected.
     :param soak: An image in use, or pulled, within this is protected.
-    :param max_deletions: The most images (an index with its manifests is one) deleted in a run.
+    :param max_deletions: The most images (an index with its manifests is one) deleted or archived in a run.
     :param retain_tags: Tags whose images are protected.
     :param protect_rollback_candidates: Protect the rollback candidates the lifecycle policy keeps.
     :param rollback_candidate_tag_prefix: The rollback candidates' tag prefix, as in the lifecycle policy.
     :param rollback_candidate_retain_count: The lifecycle's rollback candidate count, or None.
     :param rollback_candidate_retain_days: The lifecycle's rollback candidate days, or None.
+    :param min_age_newer_only: The least age protects only images newer than the newest one in use or retained.
+    :param archive_superseded: Archive the rollback candidates with a finding that no image in use or retained has.
     """
 
     repository_name: str
@@ -182,6 +222,8 @@ class Settings:
     rollback_candidate_tag_prefix: str
     rollback_candidate_retain_count: Optional[int]
     rollback_candidate_retain_days: Optional[float]
+    min_age_newer_only: bool = False
+    archive_superseded: bool = False
 
     def __post_init__(self) -> None:
         if not self.repository_name:
@@ -252,6 +294,13 @@ class Settings:
                 rollback_candidate_retain_days=_optional_number(
                     environ, "ROLLBACK_CANDIDATE_RETAIN_DAYS", float
                 ),
+                # The module sets these two only when they are on.
+                min_age_newer_only=_boolean(
+                    {"MIN_AGE_NEWER_ONLY": "false", **environ}, "MIN_AGE_NEWER_ONLY"
+                ),
+                archive_superseded=_boolean(
+                    {"ARCHIVE_SUPERSEDED": "false", **environ}, "ARCHIVE_SUPERSEDED"
+                ),
             )
         except KeyError as err:
             raise SettingsError(f"The environment variable {err} is missing.") from err
@@ -296,6 +345,8 @@ class Image:
     :param media_type: The manifest's media type, if ECR gave one.
     :param artifact_media_type: The artifact media type, if ECR gave one.
     :param status: ACTIVE, ARCHIVED or ACTIVATING; None if ECR didn't say.
+    :param last_archived_at: When it was last archived, if ever.
+    :param last_activated_at: When it was last restored from the archive, if ever.
     """
 
     digest: str
@@ -305,6 +356,8 @@ class Image:
     media_type: Optional[str]
     artifact_media_type: Optional[str]
     status: Optional[str]
+    last_archived_at: Optional[datetime] = None
+    last_activated_at: Optional[datetime] = None
 
     @classmethod
     def from_detail(cls, detail: Mapping[str, Any]) -> "Image":
@@ -320,6 +373,8 @@ class Image:
             media_type=detail.get("imageManifestMediaType"),
             artifact_media_type=detail.get("artifactMediaType"),
             status=detail.get("imageStatus"),
+            last_archived_at=detail.get("lastArchivedAt"),
+            last_activated_at=detail.get("lastActivatedAt"),
         )
 
     @property
@@ -359,6 +414,8 @@ class Repository:
     :param images: The images, by digest.
     :param references: For each index, the digests it references.
     :param attestations: The digests an index annotates as an attestation.
+    :param unread: The indexes, and the images that may be one, whose manifest ECR doesn't return, as they weren't
+        ACTIVE when the job read the repository. What they reference is unknown.
     """
 
     def __init__(
@@ -366,10 +423,12 @@ class Repository:
         images: Mapping[str, Image],
         references: Mapping[str, Tuple[str, ...]],
         attestations: FrozenSet[str],
+        unread: FrozenSet[str] = frozenset(),
     ) -> None:
         self.images = dict(images)
         self.references = dict(references)
         self.attestations = attestations
+        self.unread = unread
         self.referenced_by: Dict[str, Set[str]] = {}
         for index, children in self.references.items():
             for child in children:
@@ -398,7 +457,7 @@ class Repository:
     ) -> "Repository":
         """
         :param details: Every ``imageDetails`` item DescribeImages gave.
-        :param manifests: The parsed manifest of every image :func:`needs_manifest` names, by digest.
+        :param manifests: The parsed manifest of every ACTIVE image :func:`needs_manifest` names, by digest.
         :return: The repository.
         :raise RepositoryError: if a manifest the job needs is missing, or an index lists no manifests.
         """
@@ -408,8 +467,12 @@ class Repository:
             images[image.digest] = image
         references: Dict[str, Tuple[str, ...]] = {}
         attestations: Set[str] = set()
+        unread: Set[str] = set()
         for digest, image in images.items():
             if not needs_manifest(image.media_type):
+                continue
+            if image.status != ACTIVE:
+                unread.add(digest)
                 continue
             if digest not in manifests:
                 raise RepositoryError(
@@ -427,7 +490,18 @@ class Repository:
                 if (entry.get("annotations") or {}).get("vnd.docker.reference.type")
                 == ATTESTATION_REFERENCE_TYPE
             )
-        return cls(images, references, frozenset(attestations))
+        return cls(images, references, frozenset(attestations), frozenset(unread))
+
+    def with_details(self, details: Iterable[Mapping[str, Any]]) -> "Repository":
+        """
+        :param details: ``imageDetails`` items that a later read gave of some of the images.
+        :return: The repository, with those images as the later read shows them.
+        """
+        images = dict(self.images)
+        for detail in details:
+            image = Image.from_detail(detail)
+            images[image.digest] = image
+        return Repository(images, self.references, self.attestations, self.unread)
 
     def with_pulls(self, pulls: Mapping[str, datetime]) -> "Repository":
         """
@@ -439,7 +513,7 @@ class Repository:
             image = images[digest]
             if image.last_pulled_at is None or moment > image.last_pulled_at:
                 images[digest] = replace(image, last_pulled_at=moment)
-        return Repository(images, self.references, self.attestations)
+        return Repository(images, self.references, self.attestations, self.unread)
 
     def is_runnable(self, digest: str) -> bool:
         """
@@ -478,11 +552,19 @@ class Evidence:
     :param vulnerabilities: For each digest, the ids of its qualifying findings' vulnerabilities.
     :param coverage: For each digest, its coverage records' ``ecrImage`` metadata.
     :param finding_usage: For each digest, the in-use details its findings carry.
+    :param first_observed: For each digest, when Inspector first reported each of its qualifying findings'
+        vulnerabilities on it.
+    :param scans: For each digest, its coverage records' scan status and reason.
+    :param all_vulnerabilities: For each digest the job asked Inspector about by itself, the ids of all its findings'
+        vulnerabilities, whatever their severity and fix, suppressed ones included.
     """
 
     vulnerabilities: Mapping[str, FrozenSet[str]]
     coverage: Mapping[str, Tuple[Mapping[str, Any], ...]]
     finding_usage: Mapping[str, Tuple[Mapping[str, Any], ...]]
+    first_observed: Mapping[str, Mapping[str, datetime]] = field(default_factory=dict)
+    scans: Mapping[str, Tuple[Tuple[str, str], ...]] = field(default_factory=dict)
+    all_vulnerabilities: Mapping[str, FrozenSet[str]] = field(default_factory=dict)
 
     @classmethod
     def build(
@@ -502,6 +584,7 @@ class Evidence:
         """
         vulnerabilities: Dict[str, Set[str]] = {}
         finding_usage: Dict[str, List[Mapping[str, Any]]] = {}
+        first_observed: Dict[str, Dict[str, datetime]] = {}
         for finding in findings:
             if (
                 finding.get("status") != "ACTIVE"
@@ -509,26 +592,18 @@ class Evidence:
                 or finding.get("fixAvailable") != "YES"
             ):
                 continue
-            details = finding.get("packageVulnerabilityDetails") or {}
-            vulnerability = (
-                details.get("vulnerabilityId")
-                or finding.get("title")
-                or finding.get("findingArn")
-            )
-            for resource in finding.get("resources") or ():
-                image = (resource.get("details") or {}).get(
-                    "awsEcrContainerImage"
-                ) or {}
-                if (
-                    resource.get("type") != "AWS_ECR_CONTAINER_IMAGE"
-                    or image.get("repositoryName") != settings.repository_name
-                    or image.get("registry") != settings.registry_id
-                    or not image.get("imageHash")
-                ):
-                    continue
+            vulnerability = vulnerability_of(finding)
+            for image in finding_images(finding, settings):
                 vulnerabilities.setdefault(image["imageHash"], set()).add(vulnerability)
                 finding_usage.setdefault(image["imageHash"], []).append(image)
+                moment = finding.get("firstObservedAt")
+                if moment is not None:
+                    observed = first_observed.setdefault(image["imageHash"], {})
+                    observed[vulnerability] = min(
+                        moment, observed.get(vulnerability, moment)
+                    )
         records: Dict[str, List[Mapping[str, Any]]] = {}
+        scans: Dict[str, List[Tuple[str, str]]] = {}
         for record in coverage:
             match = _IMAGE_ARN.match(record.get("resourceId", ""))
             if (
@@ -541,6 +616,10 @@ class Evidence:
             records.setdefault(match["digest"], []).append(
                 (record.get("resourceMetadata") or {}).get("ecrImage") or {}
             )
+            scan = record.get("scanStatus") or {}
+            scans.setdefault(match["digest"], []).append(
+                (scan.get("statusCode") or "", scan.get("reason") or "")
+            )
         return cls(
             vulnerabilities={
                 digest: frozenset(ids) for digest, ids in vulnerabilities.items()
@@ -549,7 +628,69 @@ class Evidence:
             finding_usage={
                 digest: tuple(items) for digest, items in finding_usage.items()
             },
+            first_observed=first_observed,
+            scans={digest: tuple(items) for digest, items in scans.items()},
         )
+
+    def scan_gap(self, digest: str) -> Optional[str]:
+        """
+        :param digest: A manifest a container can run.
+        :return: Why all its findings aren't known, or None if they are.
+        """
+        scans = self.scans.get(digest, ())
+        if not scans:
+            return f"{digest}: Inspector has no coverage record of it"
+        for scan in scans:
+            if scan != SCANNED:
+                return f"{digest}: Inspector's scan is {'/'.join(scan)}"
+        if digest not in self.all_vulnerabilities:
+            return f"{digest}: it came into use during the run, and its findings weren't read"
+        return None
+
+    def with_all_vulnerabilities(
+        self, vulnerabilities: Mapping[str, FrozenSet[str]]
+    ) -> "Evidence":
+        """
+        :param vulnerabilities: For some digests, the vulnerabilities a read of all their findings gave.
+        :return: The evidence with them too. What one read shows counts though another misses it.
+        """
+        merged = dict(self.all_vulnerabilities)
+        for digest, ids in vulnerabilities.items():
+            merged[digest] = merged.get(digest, frozenset()) | ids
+        return replace(self, all_vulnerabilities=merged)
+
+
+def finding_images(
+    finding: Mapping[str, Any], settings: Settings
+) -> List[Mapping[str, Any]]:
+    """
+    :param finding: One ``findings`` item of ListFindings.
+    :param settings: The job's settings.
+    :return: The ``awsEcrContainerImage`` details of this repository's images it is on.
+    """
+    images = []
+    for resource in finding.get("resources") or ():
+        image = (resource.get("details") or {}).get("awsEcrContainerImage") or {}
+        if (
+            resource.get("type") == "AWS_ECR_CONTAINER_IMAGE"
+            and image.get("repositoryName") == settings.repository_name
+            and image.get("registry") == settings.registry_id
+            and image.get("imageHash")
+        ):
+            images.append(image)
+    return images
+
+
+def vulnerability_of(finding: Mapping[str, Any]) -> str:
+    """
+    :param finding: One ``findings`` item of ListFindings.
+    :return: What tells its vulnerability from others, on any image: the vulnerability's id.
+    """
+    return (
+        (finding.get("packageVulnerabilityDetails") or {}).get("vulnerabilityId")
+        or finding.get("title")
+        or finding.get("findingArn")
+    )
 
 
 @dataclass(frozen=True)
@@ -1032,6 +1173,12 @@ class Verdict:
         are what the job reads again before deleting.
     :param in_use_by: The ECS and Lambda uses that name one of its digests or tags.
     :param in_use_sources: What shows it in use: ``ecs``, ``lambda``, ``inspector``, ``ecr_pull_record``.
+    :param status: Its root's status.
+    :param last_activated_at: When one of its manifests was last restored from the archive, if ever.
+    :param superseded: True if it is a rollback candidate whose fix is deployed (``archive_superseded``).
+    :param fixed_vulnerabilities: Those of ``vulnerabilities`` that no image in use or retained has; None if
+        ``archive_superseded`` is off or what those images have isn't known.
+    :param may_belong_to: For an ACTIVE manifest no ACTIVE index references, the indexes in the archive that may.
     """
 
     unit: Unit
@@ -1047,6 +1194,33 @@ class Verdict:
     runnable_digests: Tuple[str, ...] = ()
     in_use_by: Tuple[Use, ...] = ()
     in_use_sources: FrozenSet[str] = frozenset()
+    status: Optional[str] = ACTIVE
+    last_activated_at: Optional[datetime] = None
+    superseded: bool = False
+    fixed_vulnerabilities: Optional[Tuple[str, ...]] = None
+    may_belong_to: Tuple[str, ...] = ()
+
+    @property
+    def action(self) -> Optional[str]:
+        """
+        :return: ``delete``, ``archive``, or None to keep it. An unprotected image is deleted, unless an archived index
+            may hold it: then it is what an archive that stopped halfway left. A superseded rollback candidate that
+            nothing else protects is archived.
+        """
+        if not self.is_vulnerable:
+            return None
+        if not self.reasons:
+            return ARCHIVE if self.may_belong_to else DELETE
+        if self.superseded and self.reasons == {ROLLBACK_CANDIDATE}:
+            return ARCHIVE
+        return None
+
+    @property
+    def is_deployed(self) -> bool:
+        """
+        :return: True if it is in use or retained: what the two rules compare the other images with.
+        """
+        return bool(self.reasons & {IN_USE, RETAINED_TAG})
 
     @property
     def is_vulnerable(self) -> bool:
@@ -1058,15 +1232,15 @@ class Verdict:
     @property
     def is_candidate(self) -> bool:
         """
-        :return: True if it is vulnerable and nothing protects it.
+        :return: True if the run would delete or archive it.
         """
-        return self.is_vulnerable and not self.reasons
+        return self.action is not None
 
     def describe(self) -> Dict[str, Any]:
         """
-        :return: The facts a log line gives about it.
+        :return: The facts a log line gives about it. Those about the archive only where they say something.
         """
-        return {
+        facts: Dict[str, Any] = {
             "digests": list(self.unit.members),
             "tags": list(self.tags),
             "pushed_at": _iso(self.pushed_at),
@@ -1078,37 +1252,346 @@ class Verdict:
             "in_use_by": [use.describe() for use in self.in_use_by],
             "vulnerabilities": list(self.vulnerabilities),
         }
+        if self.status != ACTIVE:
+            facts["status"] = self.status
+        if self.last_activated_at is not None:
+            facts["last_activated_at"] = _iso(self.last_activated_at)
+        if self.fixed_vulnerabilities is not None:
+            facts["fixed_vulnerabilities"] = list(self.fixed_vulnerabilities)
+        if self.may_belong_to:
+            facts["may_belong_to"] = list(self.may_belong_to[:MOST_LISTED])
+        if IN_ARCHIVED_INDEX in self.reasons:
+            facts["what_to_do"] = WHAT_TO_DO
+        return facts
 
 
 @dataclass(frozen=True)
-class Deletion:
+class Removal:
     """
-    How one unit is deleted.
+    How one unit is deleted or archived.
 
     :param verdict: The unit's verdict.
-    :param batches: The digests to delete, in order: the root alone first, then what it referenced, level by level.
-    :param kept: The manifests it references that another index, still in the repository, references too.
+    :param action: ``delete`` or ``archive``.
+    :param batches: The digests that go, in order: the root alone first, then what it referenced, level by level.
+    :param kept: The manifests it references that another index needs where they are.
     """
 
     verdict: Verdict
+    action: str
     batches: Tuple[Tuple[str, ...], ...]
     kept: Tuple[str, ...]
 
     @property
     def digests(self) -> List[str]:
         """
-        :return: The digests it deletes, in order.
+        :return: The digests that go, in order.
         """
         return [digest for batch in self.batches for digest in batch]
 
     def describe(self) -> Dict[str, Any]:
         """
-        :return: The facts a log line gives about it: the digests it deletes, and those it keeps for another index.
+        :return: The facts a log line gives about it: the digests that go, those it keeps for another index, and for an
+            archive, the findings that no image in use or retained has.
         """
         facts = self.verdict.describe()
         facts["digests"] = self.digests
         facts["kept_for_another_index"] = list(self.kept)
+        if self.action == ARCHIVE:
+            facts.setdefault("fixed_vulnerabilities", None)
         return facts
+
+
+class RemovalOrder:
+    """
+    Works out which manifests go with each unit, in the order the units go.
+
+    ECR deletes a manifest only when no index in the repository references it, and archives one only when no ACTIVE
+    index does. An index archived earlier in the run is still in the repository, and no longer ACTIVE.
+
+    :param repository: The repository.
+    :param vulnerable: The digests with a qualifying finding.
+    """
+
+    def __init__(self, repository: Repository, vulnerable: FrozenSet[str]) -> None:
+        self._repository = repository
+        self._vulnerable = vulnerable
+        self._present = set(repository.references)
+        self._active = set(repository.references)
+
+    def remove(
+        self, unit: Unit, action: str
+    ) -> Tuple[Tuple[Tuple[str, ...], ...], Tuple[str, ...]]:
+        """
+        :param unit: The next unit to go.
+        :param action: ``delete`` or ``archive``.
+        :return: The digests that go with it, the root alone first, then what it referenced, level by level; and the
+            manifests it references that stay, as another index needs them where they are.
+        """
+        references = self._repository.references
+        batches: List[Tuple[str, ...]] = [(unit.root,)]
+        self._remove(unit.root, action)
+        kept: List[str] = []
+        level = list(references.get(unit.root, ()))
+        done: Set[str] = {unit.root}
+        holding = self._present if action == DELETE else self._active
+        while level:
+            batch = []
+            next_level: List[str] = []
+            for digest in dict.fromkeys(level):
+                if digest in done or digest not in self._repository.images:
+                    continue
+                done.add(digest)
+                if self._repository.referenced_by.get(digest, set()) & holding:
+                    kept.append(digest)
+                    continue
+                batch.append(digest)
+                self._remove(digest, action)
+                next_level.extend(references.get(digest, ()))
+            if batch and action == ARCHIVE:
+                # The vulnerable ones last: if the archive stops on the way, their findings tell the next run.
+                batch.sort(key=lambda digest: digest in self._vulnerable)
+            if batch:
+                batches.append(tuple(batch))
+            level = next_level
+        return tuple(batches), tuple(kept)
+
+    def _remove(self, digest: str, action: str) -> None:
+        self._active.discard(digest)
+        if action == DELETE:
+            self._present.discard(digest)
+
+
+@dataclass(frozen=True)
+class Baseline:
+    """
+    The images in use or retained, which the two rules compare the others with.
+
+    :param newest_pushed_at: When the newest of them was pushed; None without one.
+    :param vulnerabilities: What Inspector finds in any of them.
+    :param unknown_because: Why that isn't all known, so no rollback candidate is superseded; empty if it is.
+    :param digests: Their manifests a container can run, whose findings the job reads.
+    """
+
+    newest_pushed_at: Optional[datetime]
+    vulnerabilities: FrozenSet[str]
+    unknown_because: Tuple[str, ...]
+    digests: Tuple[str, ...]
+
+    @classmethod
+    def build(cls, verdicts: Iterable[Verdict], evidence: Evidence) -> "Baseline":
+        """
+        :param verdicts: Every unit's verdict.
+        :param evidence: What Inspector says.
+        :return: The baseline.
+        """
+        newest: Optional[datetime] = None
+        digests: List[str] = []
+        unknown: List[str] = []
+        deployed = False
+        for verdict in verdicts:
+            if IN_USE_UNKNOWN in verdict.reasons:
+                unknown.append(f"{verdict.unit.root}: its use is unknown")
+            if not verdict.is_deployed:
+                continue
+            deployed = True
+            if verdict.pushed_at is not None:
+                newest = max(verdict.pushed_at, newest or verdict.pushed_at)
+            if not verdict.runnable_digests:
+                unknown.append(
+                    f"{verdict.unit.root}: it is {verdict.status}, with no image in it to ask Inspector about"
+                )
+            digests.extend(verdict.runnable_digests)
+        if not deployed:
+            unknown.append("no image is in use or retained")
+        digests = sorted(set(digests))
+        unknown.extend(filter(None, map(evidence.scan_gap, digests)))
+        vulnerabilities: Set[str] = set()
+        for digest in digests:
+            vulnerabilities.update(evidence.vulnerabilities.get(digest, ()))
+            vulnerabilities.update(evidence.all_vulnerabilities.get(digest, ()))
+        return cls(
+            newest_pushed_at=newest,
+            vulnerabilities=frozenset(vulnerabilities),
+            unknown_because=tuple(unknown),
+            digests=tuple(digests),
+        )
+
+    def describe_unknown(self) -> List[str]:
+        """
+        :return: Why no candidate is superseded, for the summary: the first ``MOST_LISTED``, and how many more.
+        """
+        listed = list(self.unknown_because[:MOST_LISTED])
+        more = len(self.unknown_because) - len(listed)
+        return listed + ([f"and {more} more"] if more else [])
+
+
+class Rules:
+    """
+    What the two opt-in rules, and the indexes in the archive, change in the verdicts :func:`judge` gave.
+
+    :param repository: The repository.
+    :param evidence: What Inspector says.
+    :param settings: The job's settings.
+    :param now: The time of the run.
+    :param judged: The verdicts.
+    :param baseline: The images in use or retained.
+    :param superseded_before: The roots an earlier plan of this run found superseded: only these may be. None for the
+        first plan.
+    """
+
+    def __init__(
+        self,
+        repository: Repository,
+        evidence: Evidence,
+        settings: Settings,
+        now: datetime,
+        judged: Iterable[Verdict],
+        baseline: Baseline,
+        superseded_before: Optional[FrozenSet[str]],
+    ) -> None:
+        self._repository = repository
+        self._evidence = evidence
+        self._settings = settings
+        self._now = now
+        self._judged = {verdict.unit.root: verdict for verdict in judged}
+        self._baseline = baseline
+        self._superseded_before = superseded_before
+
+    # --- Public methods ---
+
+    def apply(self) -> Tuple[Verdict, ...]:
+        """
+        :return: The verdicts the run acts on.
+        """
+        return tuple(self._apply(verdict) for verdict in self._judged.values())
+
+    # --- Private methods ---
+
+    def _apply(self, verdict: Verdict) -> Verdict:
+        reasons = set(verdict.reasons)
+        if self._settings.min_age_newer_only and self._passed_over(verdict):
+            reasons.discard(RECENT)
+        holders = self._may_belong_to(verdict)
+        if holders and not self._may_finish(verdict, holders):
+            reasons.add(IN_ARCHIVED_INDEX)
+        fixed: Optional[Tuple[str, ...]] = None
+        if self._settings.archive_superseded and not self._baseline.unknown_because:
+            fixed = tuple(
+                vulnerability
+                for vulnerability in verdict.vulnerabilities
+                if vulnerability not in self._baseline.vulnerabilities
+            )
+        return replace(
+            verdict,
+            reasons=frozenset(reasons),
+            superseded=self._superseded(verdict, fixed or ()),
+            fixed_vulnerabilities=fixed,
+            may_belong_to=holders,
+        )
+
+    def _may_belong_to(self, verdict: Verdict) -> Tuple[str, ...]:
+        """
+        ECR doesn't say what an index in the archive references, nor which index references a manifest. But it takes an
+        index only once its manifests are there, so one pushed before a manifest can't hold it.
+
+        :param verdict: A unit's verdict.
+        :return: For an ACTIVE manifest that isn't an index, the indexes in the archive that may reference it, the one
+            pushed soonest after it first.
+        """
+        root = self._repository.images[verdict.unit.root]
+        if (
+            root.status != ACTIVE
+            or root.is_index
+            or root.digest in self._repository.references
+        ):
+            return ()
+        found = [
+            index
+            for index in (
+                self._repository.images[digest] for digest in self._repository.unread
+            )
+            if root.pushed_at is None
+            or index.pushed_at is None
+            or index.pushed_at >= root.pushed_at
+        ]
+        found.sort(
+            key=lambda index: (
+                index.pushed_at is None,
+                index.pushed_at or self._now,
+                index.digest,
+            )
+        )
+        return tuple(index.digest for index in found)
+
+    def _may_finish(self, verdict: Verdict, holders: Sequence[str]) -> bool:
+        """
+        An archive takes the index first, a restore takes it last. So an ACTIVE manifest of an archived index is left
+        from an archive that stopped, unless it was restored after the index was archived, or the index is on its way
+        back: then a person is restoring the image, or left the restore halfway.
+
+        :param verdict: An ACTIVE manifest's verdict.
+        :param holders: The indexes in the archive that may reference it.
+        :return: True if the job may archive it: the rule that archives is on, and whichever of the indexes holds it,
+            no one restored it since, and the index is neither in use nor retained.
+        """
+        if not self._settings.archive_superseded:
+            return False
+        activated = self._repository.images[verdict.unit.root].last_activated_at
+        for digest in holders:
+            index = self._repository.images[digest]
+            if index.status != ARCHIVED or index.last_archived_at is None:
+                return False
+            if activated is not None and activated >= index.last_archived_at:
+                return False
+            if self._judged[digest].is_deployed:
+                return False
+        return True
+
+    def _passed_over(self, verdict: Verdict) -> bool:
+        """
+        :param verdict: A unit's verdict.
+        :return: True if none of its manifests is recent any more: each was pushed before the least age, or before the
+            newest image in use or retained and more than ``PASSED_OVER_MIN_AGE`` ago.
+        """
+        newest = self._baseline.newest_pushed_at
+        if newest is None:
+            return False
+        for digest in verdict.unit.members:
+            pushed_at = self._repository.images[digest].pushed_at
+            if pushed_at is None:
+                return False
+            age = self._now - pushed_at
+            if age < self._settings.min_age and (
+                pushed_at >= newest or age < PASSED_OVER_MIN_AGE
+            ):
+                return False
+        return True
+
+    def _superseded(self, verdict: Verdict, fixed: Iterable[str]) -> bool:
+        """
+        Inspector reports a new vulnerability image by image. A run in between would see it on the candidates, and not
+        yet on the image in use, and archive every candidate. So a finding counts once Inspector has reported it for
+        the soak.
+
+        :param verdict: A unit's verdict.
+        :param fixed: Its vulnerabilities that no image in use or retained has.
+        :return: True if it is a rollback candidate that one of them supersedes.
+        """
+        if ROLLBACK_CANDIDATE not in verdict.reasons or (
+            self._superseded_before is not None
+            and verdict.unit.root not in self._superseded_before
+        ):
+            return False
+        soak_start = self._now - self._settings.soak
+        observed = [
+            self._evidence.first_observed.get(digest, {})
+            for digest in verdict.unit.members
+        ]
+        return any(
+            vulnerability in times and times[vulnerability] <= soak_start
+            for vulnerability in fixed
+            for times in observed
+        )
 
 
 @dataclass(frozen=True)
@@ -1117,18 +1600,22 @@ class Plan:
     What a run decided.
 
     :param verdicts: A verdict for every unit.
-    :param deletions: The units to delete, oldest first, up to the cap.
+    :param removals: The units to delete or archive, oldest first, up to the cap.
     :param left_by_cap: The candidates the cap leaves for a later run.
     :param manifests_seen: How many manifests the repository holds.
+    :param baseline: The images in use or retained.
+    :param unread: The indexes in the archive, whose manifests the job can't read.
     :param view: What ECS and Lambda say runs, and whether the view is complete.
     :param pulled_on_recheck: The candidates' manifests that a read before deleting showed a newer pull of.
     :param dropped_on_recheck: The candidates the reads before deleting showed in use: their roots.
     """
 
     verdicts: Tuple[Verdict, ...]
-    deletions: Tuple[Deletion, ...]
+    removals: Tuple[Removal, ...]
     left_by_cap: Tuple[Verdict, ...]
     manifests_seen: int
+    baseline: Baseline
+    unread: FrozenSet[str]
     view: Runtime = field(default_factory=Runtime)
     pulled_on_recheck: Tuple[str, ...] = ()
     dropped_on_recheck: Tuple[str, ...] = ()
@@ -1138,16 +1625,29 @@ class Plan:
         """
         :return: Every candidate, those the cap leaves included, oldest first.
         """
-        return [deletion.verdict for deletion in self.deletions] + list(
-            self.left_by_cap
+        return [removal.verdict for removal in self.removals] + list(self.left_by_cap)
+
+    @property
+    def halfway_indexes(self) -> List[str]:
+        """
+        :return: The archived indexes that may hold what an archive that stopped halfway left, and the run would
+            archive: whose status the job reads again first, so it undoes no restore that began meanwhile.
+        """
+        return list(
+            dict.fromkeys(
+                digest
+                for verdict in self.candidates
+                if verdict.action == ARCHIVE
+                for digest in verdict.may_belong_to
+            )
         )
 
     @property
     def recheck_digests(self) -> List[str]:
         """
         :return: The runnable manifests of every candidate, the cap's leftovers included, once each: whose pull records
-            the job reads again before deleting. A pull a read finds, or a task it shows, can only protect more, so
-            the candidates after it are among these.
+            the job reads again before deleting or archiving. A pull a read finds, or a task it shows, can only protect
+            more (:func:`plan`'s ``earlier`` sees to it), so the candidates after it are among these.
         """
         return list(
             dict.fromkeys(
@@ -1158,15 +1658,24 @@ class Plan:
         )
 
     @property
-    def kept_vulnerable(self) -> List[Verdict]:
+    def kept(self) -> List[Verdict]:
         """
-        :return: The vulnerable units something protects.
+        :return: The units the log says are kept, and why: the vulnerable ones something protects, and those that aren't
+            ACTIVE.
         """
         return [
             verdict
             for verdict in self.verdicts
-            if verdict.is_vulnerable and verdict.reasons
+            if not verdict.is_candidate
+            and (verdict.is_vulnerable or NOT_ACTIVE in verdict.reasons)
         ]
+
+    @property
+    def supersedes(self) -> bool:
+        """
+        :return: True if the run would archive a superseded candidate, the cap's leftovers included.
+        """
+        return any(verdict.superseded for verdict in self.candidates)
 
     def summary(self, settings: Settings) -> Dict[str, Any]:
         """
@@ -1174,6 +1683,10 @@ class Plan:
         :return: The run's counts.
         """
         vulnerable = [verdict for verdict in self.verdicts if verdict.is_vulnerable]
+        planned = {
+            action: sum(removal.action == action for removal in self.removals)
+            for action in (DELETE, ARCHIVE)
+        }
         return {
             "repository": settings.repository_name,
             "dry_run": settings.dry_run,
@@ -1195,10 +1708,16 @@ class Plan:
             "view": self.view.describe(),
             "pulled_on_recheck": len(self.pulled_on_recheck),
             "dropped_on_recheck": len(self.dropped_on_recheck),
-            "candidates": len(self.deletions) + len(self.left_by_cap),
-            "deleted": 0 if settings.dry_run else len(self.deletions),
-            "would_delete": len(self.deletions) if settings.dry_run else 0,
+            "candidates": len(self.candidates),
+            "deleted": 0 if settings.dry_run else planned[DELETE],
+            "would_delete": planned[DELETE] if settings.dry_run else 0,
+            "archived": 0 if settings.dry_run else planned[ARCHIVE],
+            "would_archive": planned[ARCHIVE] if settings.dry_run else 0,
             "left_by_cap": len(self.left_by_cap),
+            "superseded": sum(verdict.superseded for verdict in self.verdicts),
+            "not_superseded_because": (
+                self.baseline.describe_unknown() if settings.archive_superseded else []
+            ),
         }
 
 
@@ -1281,6 +1800,12 @@ def judge(
         reasons.add(RECENT)
     if any(image.status != ACTIVE for image in images):
         reasons.add(NOT_ACTIVE)
+    # A restore changes neither the push time nor the pull time, so nothing else says that the image just came back.
+    activations = [
+        image.last_activated_at for image in images if image.last_activated_at
+    ]
+    if any(moment > now - settings.min_age for moment in activations):
+        reasons.add(RESTORED)
 
     soak_start = now - settings.soak
     in_use_counts: List[int] = []
@@ -1351,6 +1876,8 @@ def judge(
         runnable_digests=tuple(image.digest for image in runnable),
         in_use_by=in_use_by,
         in_use_sources=frozenset(sources),
+        status=root.status,
+        last_activated_at=max(activations, default=None),
     )
 
 
@@ -1360,22 +1887,36 @@ def plan(
     view: Runtime,
     settings: Settings,
     now: datetime,
+    earlier: Optional[Plan] = None,
 ) -> Plan:
     """
-    Judge every unit and order the deletions.
+    Judge every unit, and order the deletions and archives.
 
     :param repository: The repository.
     :param evidence: What Inspector says.
     :param view: What ECS and Lambda say runs.
     :param settings: The job's settings.
     :param now: The time of the run.
+    :param earlier: The plan of this run's first reads, when these are the reads before deleting. An image they show in
+        use only protects more then: it neither passes another over nor supersedes one that wasn't already, as only
+        the earlier plan's candidates were read again.
     :return: The plan.
     """
     rollback_kept = rollback_candidates_kept(repository.images.values(), settings, now)
-    verdicts = tuple(
+    judged = [
         judge(repository, unit, evidence, view, settings, rollback_kept, now)
         for unit in repository.units
-    )
+    ]
+    baseline = Baseline.build(judged, evidence)
+    superseded_before: Optional[FrozenSet[str]] = None
+    if earlier is not None:
+        baseline = replace(baseline, newest_pushed_at=earlier.baseline.newest_pushed_at)
+        superseded_before = frozenset(
+            verdict.unit.root for verdict in earlier.verdicts if verdict.superseded
+        )
+    verdicts = Rules(
+        repository, evidence, settings, now, judged, baseline, superseded_before
+    ).apply()
     candidates = sorted(
         (verdict for verdict in verdicts if verdict.is_candidate),
         key=lambda verdict: (
@@ -1384,41 +1925,21 @@ def plan(
             verdict.unit.root,
         ),
     )
-    chosen = candidates[: settings.max_deletions]
-    # An index still in the repository keeps everything it references, so a manifest goes only once no index left
-    # references it. The cap leaves some candidates' indexes in place: they keep their manifests too.
-    present = set(repository.references)
-    deletions = []
-    for verdict in chosen:
-        batches: List[Tuple[str, ...]] = [(verdict.unit.root,)]
-        present.discard(verdict.unit.root)
-        kept: List[str] = []
-        level = list(repository.references.get(verdict.unit.root, ()))
-        done: Set[str] = {verdict.unit.root}
-        while level:
-            batch = []
-            next_level: List[str] = []
-            for digest in dict.fromkeys(level):
-                if digest in done or digest not in repository.images:
-                    continue
-                done.add(digest)
-                if repository.referenced_by.get(digest, set()) & present:
-                    kept.append(digest)
-                    continue
-                batch.append(digest)
-                present.discard(digest)
-                next_level.extend(repository.references.get(digest, ()))
-            if batch:
-                batches.append(tuple(batch))
-            level = next_level
-        deletions.append(
-            Deletion(verdict=verdict, batches=tuple(batches), kept=tuple(kept))
+    # The cap leaves some candidates' indexes in place: they keep their manifests too.
+    order = RemovalOrder(repository, frozenset(evidence.vulnerabilities))
+    removals = []
+    for verdict in candidates[: settings.max_deletions]:
+        batches, kept = order.remove(verdict.unit, verdict.action)
+        removals.append(
+            Removal(verdict=verdict, action=verdict.action, batches=batches, kept=kept)
         )
     return Plan(
         verdicts=verdicts,
-        deletions=tuple(deletions),
+        removals=tuple(removals),
         left_by_cap=tuple(candidates[settings.max_deletions :]),
         manifests_seen=len(repository.images),
+        baseline=baseline,
+        unread=repository.unread,
         view=view,
     )
 
