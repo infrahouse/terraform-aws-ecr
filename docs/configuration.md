@@ -199,7 +199,8 @@ from 300 to 900 seconds, as it reads every finding on the images in use or retai
 the timeout. Once the dry run is off, the plan gives the role `ecr:UpdateImageStorageClass` on this repository.
 
 To turn it off, set it to `false` again, and not by going back to an older version of the module: the cleanup of 1.1.1
-and older fails every run while an index is in the archive, and deletes nothing.
+and older fails every run while an index, or an image whose type ECR doesn't give, is in the archive, and deletes
+nothing.
 [Go Back to 1.1.1 or Older](troubleshooting.md#go-back-to-111-or-older) says what to do first.
 
 **`vulnerable_image_cleanup_archive_retain_days`** is how long an image stays in the archive before the lifecycle policy

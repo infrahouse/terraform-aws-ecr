@@ -517,11 +517,11 @@ lifecycle rule for the archive goes with it, so archived images stay
 until someone deletes them. The cleanup runs on beside them.
 
 **Don't turn it off by going back to version 1.1.1 or older.** Their
-cleanup can't read an index in the archive: every run fails, and nothing
-is deleted, until no index is left there. Before you go back, turn the
-rule off, and restore or delete every archived index:
-[Troubleshooting](https://infrahouse.github.io/terraform-aws-ecr/troubleshooting/#go-back-to-111-or-older)
-has the commands.
+cleanup can't read an index in the archive, nor an archived image whose
+type ECR doesn't give: every run fails, and nothing is deleted, until
+none is left there. Turn the rule off first, and then restore or delete
+each of them. Something may still need a part of one, so follow
+[Troubleshooting](https://infrahouse.github.io/terraform-aws-ecr/troubleshooting/#go-back-to-111-or-older).
 
 #### Restore an archived image
 
