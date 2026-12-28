@@ -203,10 +203,11 @@ The rules, which must stay right:
   any read showed counts, though a later one doesn't show it
   (`Repository.with_details`); an image no longer listed is `NOT_LISTED`,
   so not ACTIVE. One that only the last look shows (`Repository.late`)
-  is judged too, its index's manifest read then: a unit with one has an
-  unknown use unless a task runs it, so it is never a candidate, nothing
-  is superseded, and the manifests it shares stay. What the reads show
-  must only protect: with
+  is judged too, its index's manifest read then: a unit with one is never
+  a candidate, and the manifests it shares stay. Its use is unknown unless
+  ECS or Lambda runs it, so nothing is superseded; nor when one runs, but
+  for an index whose platform images were deployed and scanned already.
+  What the reads show must only protect: with
   `plan(earlier=...)` a unit keeps every reason it had, is superseded
   only if it was, and keeps the archived indexes that may hold it, so
   every second-plan candidate is a first-plan one with the same action,

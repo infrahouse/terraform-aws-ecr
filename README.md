@@ -413,9 +413,9 @@ a tag, a restore, an archive or a push that came meanwhile. If a read
 shows a newer pull, a task that runs an image, or such a change, it
 judges again with it, which only ever keeps more. Each run logs a
 `"recheck"` line with what it read again, the pulls it found, the
-candidates it dropped and the images it hadn't seen before (`late`), and
-the summary counts the first two (`pulled_on_recheck`,
-`dropped_on_recheck`).
+candidates it dropped and the images it hadn't seen before (`late`). The
+summary counts the pulls (`pulled_on_recheck`) and the dropped candidates
+(`dropped_on_recheck`).
 
 Inspector's scans record no pull. The job's own reads record one on
 what they read with BatchGetImage: every index, and any manifest whose

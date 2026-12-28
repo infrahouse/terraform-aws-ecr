@@ -207,9 +207,10 @@ Lambda in the repository's account and Region, taken from the repository's ARN.
    read again too, and each run that does logs a `recheck` line.
 
     An image that this last list shows for the first time counts too. The function reads its manifest if it is an index,
-    and leaves every manifest it references where it is. Nobody asked Inspector about it, so its use is unknown, unless
-    a task runs it: it is never deleted or archived itself, and no rollback candidate is archived in that run. The
-    `recheck` line lists these images in `late`.
+    and leaves every manifest it references where it is. It is never deleted or archived itself. Nobody asked Inspector
+    about it, so its use is unknown, unless ECS or Lambda runs it, and no rollback candidate is archived in that run.
+    One that runs has the same effect, as its findings are unknown, but for a new index whose platform images were in
+    use and scanned already. The `recheck` line lists these images in `late`.
 5. **It acts.** In a dry run, it logs a `would_delete` or `would_archive` line per image and does neither. Otherwise it
    deletes or archives each image in order: the index alone first, then the manifests it referenced, level by level. A
    deletion leaves those that an index still in the repository references, an archive those that an ACTIVE index does.
@@ -238,7 +239,7 @@ manifest it references. Each kept image's log line lists its reasons:
   (`lastInUseAt`). Or ECR recorded a pull of one of its platform images, or of a single-manifest image, within the
   soak (`lastRecordedPullTime`).
 - **`in_use_unknown`**: the function can't tell whether it is in use. See [How It Judges Use](#how-it-judges-use). An
-  image that ECR first listed during the run has it too, unless a task runs it.
+  image that ECR first listed during the run has it too, unless ECS or Lambda runs it.
 - **`recent`**: it was pushed within `vulnerable_image_cleanup_min_age_days`, so an image waiting for its pin isn't
   deleted. `enable_vulnerable_image_cleanup_min_age_newer_only` narrows this: see
   [The Two Opt-In Rules](#the-two-opt-in-rules).
@@ -370,9 +371,9 @@ ACTIVE image is unknown, or when the findings of an image in use or retained are
 coverage record of one of its platform images, its scan isn't `ACTIVE` with the reason `SUCCESSFUL`, a finding on it has
 no vulnerability id, its index references a manifest that ECR's list of images doesn't have, or it came into use during
 the run. Nor are they known when a manifest of it isn't ACTIVE, at first or at the last look, whatever Inspector's
-records still say: Inspector scans no image in the archive. An image pushed during the run has an unknown use. And no
-candidate is superseded whose own index references a manifest that ECR doesn't list. The summary's
-`not_superseded_because` gives the first ten of these.
+records still say: Inspector scans no image in the archive. The use of an image pushed during the run is unknown,
+unless ECS or Lambda runs it. And no candidate is superseded whose own index references a manifest that ECR doesn't
+list. The summary's `not_superseded_because` gives the first ten of these.
 
 ### The Archive
 
