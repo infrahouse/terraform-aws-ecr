@@ -555,9 +555,16 @@ class Repo:
         return made
 
     def update(self, image_digest: str, **fields: Any) -> None:
-        """Change what DescribeImages says of an image already added."""
+        """
+        Change what DescribeImages says of an image already added.
+
+        :param image_digest: The image.
+        :param fields: The fields' new values; None leaves the field out.
+        """
         (detail,) = [d for d in self.details if d["imageDigest"] == image_digest]
         detail.update(fields)
+        for name in [name for name, value in fields.items() if value is None]:
+            del detail[name]
 
     def vulnerable(
         self,
@@ -569,7 +576,6 @@ class Repo:
         repository: str = REPOSITORY,
         in_use_count: Optional[int] = None,
         last_in_use: Optional[float] = None,
-        first_observed: float = 10,
     ) -> None:
         """Add a finding on a scanned image."""
         image = {
@@ -594,7 +600,7 @@ class Repo:
                 "title": f"{vulnerability} - zlib",
                 "remediation": {"recommendation": {"text": "None Provided"}},
                 "severity": severity,
-                "firstObservedAt": days_ago(first_observed),
+                "firstObservedAt": days_ago(10),
                 "lastObservedAt": days_ago(1),
                 "status": status,
                 "fixAvailable": fix,
@@ -661,9 +667,11 @@ class Repo:
         referenced_by: Optional[Dict[str, Sequence[str]]] = None,
         archives: Sequence[str] = (),
         archive_error: Optional[Tuple[str, str]] = None,
+        archive_status: str = "ARCHIVED",
         deployed: Sequence[str] = (),
         reread: bool = True,
-        halfway: Optional[Dict[str, Dict[str, Any]]] = None,
+        recheck_changes: Sequence[Dict[str, Dict[str, Any]]] = (),
+        last_look: Optional[Dict[str, Optional[Dict[str, Any]]]] = None,
         **overrides: Any,
     ) -> Dict[str, Any]:
         """
@@ -678,22 +686,34 @@ class Repo:
         candidates.
 
         ``archives`` are the images the run must archive, in order, after its deletions; any other archive fails the
-        test. ``archive_error`` is an image of them, and the error ECR gives for it: the run must archive none after.
+        test. ``archive_error`` is an image of them, and the error ECR gives for it: the run must archive none after,
+        unless the image is gone. ``archive_status`` is the status ECR's answers show.
         ``referenced_by`` gives, for an image ECR refuses to delete, the indexes its answer names.
 
         ``deployed`` are the images in use or retained whose findings the run must read, of any severity: once before
         it decides, and when it has something to archive (``reread``), once more after the reads again.
 
-        ``halfway`` are the archived indexes the run must read again before it finishes an archive that stopped
-        halfway, each with what changed in DescribeImages' answer since the first read.
+        ``recheck_changes`` gives, for each of those reads, what else changed in DescribeImages' answer for an image
+        since the first read. ``last_look`` gives the same for the run's last look at the whole repository, which
+        follows them, or None for an image that is gone; without ``recheck``, it finds nothing new either.
         """
         rechecked: List[List[str]] = []
 
         def found_nothing_new(
             _settings: selection.Settings, _clients: cleanup.Clients, digests: Any
-        ) -> Tuple[Dict[str, datetime], selection.Runtime]:
+        ) -> Tuple[List[Dict[str, Any]], selection.Runtime]:
             rechecked.append(list(digests))
-            return {}, selection.Runtime()
+            return [], selection.Runtime()
+
+        def looks_the_same(_digests: Any) -> List[Dict[str, Any]]:
+            """
+            Stand in for the last look, which finds nothing new.
+
+            :param _digests: The candidates' manifests.
+            :return: No image: what the first read showed stays.
+            """
+            assert rechecked, "The last look comes after the reads again."
+            return []
 
         with Stubs() as stubs:
             self.stub_reads(stubs)
@@ -703,16 +723,22 @@ class Repo:
                     self.stub_findings_of(
                         stubs.inspector, deployed, self.findings_on_reread
                     )
+            stand_ins = contextlib.ExitStack()
             if recheck is None:
-                stand_in = mock.patch.object(cleanup, "recheck", found_nothing_new)
-            else:
-                stand_in = contextlib.nullcontext()
-                if recheck:
-                    self.stub_recheck(stubs.ecr, recheck, recheck_pulls)
-                    self.stub_tasks(stubs.ecs, self.tasks_on_recheck or self.tasks)
+                assert not recheck_changes and not last_look, "Name what is read again."
+                stand_ins.enter_context(
+                    mock.patch.object(cleanup, "recheck", found_nothing_new)
+                )
+                stand_ins.enter_context(
+                    mock.patch.object(
+                        cleanup.ImagesAgain, "read_all", staticmethod(looks_the_same)
+                    )
+                )
+            elif recheck:
+                self.stub_recheck(stubs.ecr, recheck, recheck_pulls, recheck_changes)
+                self.stub_tasks(stubs.ecs, self.tasks_on_recheck or self.tasks)
+                self.stub_last_look(stubs.ecr, last_look or {})
             ecr_stub = stubs.ecr
-            if halfway:
-                self.stub_halfway(ecr_stub, halfway)
             for number, batch in enumerate(deletions):
                 if number == throttled:
                     ecr_stub.add_client_error(
@@ -754,8 +780,8 @@ class Repo:
                         "imageIds": [{"imageDigest": image} for image in batch],
                     },
                 )
-            self.stub_archives(ecr_stub, archives, archive_error)
-            with stand_in:
+            self.stub_archives(ecr_stub, archives, archive_error, archive_status)
+            with stand_ins:
                 summary = cleanup.run(settings(**overrides), stubs.clients, NOW)
             stubs.assert_no_pending_responses()
         if recheck is None:
@@ -769,8 +795,16 @@ class Repo:
         ecr_stub: Stubber,
         digests: Sequence[str],
         error: Optional[Tuple[str, str]] = None,
+        status: str = "ARCHIVED",
     ) -> None:
-        """Answer UpdateImageStorageClass, one call an image, up to the one that fails."""
+        """
+        Answer an UpdateImageStorageClass call for each digest, in order.
+
+        :param ecr_stub: The ECR client's stubber.
+        :param digests: The images the run must archive.
+        :param error: One of them, and the error code ECR gives for it. No call is expected after it, unless the image is gone.
+        :param status: The status ECR's answers show.
+        """
         for image_digest in digests:
             expected = {
                 "registryId": REGISTRY,
@@ -794,27 +828,34 @@ class Repo:
                     "registryId": REGISTRY,
                     "repositoryName": REPOSITORY,
                     "imageId": {"imageDigest": image_digest},
-                    "imageStatus": "ARCHIVED",
+                    "imageStatus": status,
                 },
                 expected,
             )
 
-    def stub_halfway(
-        self, ecr_stub: Stubber, changes: Dict[str, Dict[str, Any]]
+    def stub_last_look(
+        self, ecr_stub: Stubber, changes: Dict[str, Optional[Dict[str, Any]]]
     ) -> None:
-        """Answer the run's read again of the archived indexes, with what changed since the first."""
-        details = {detail["imageDigest"]: detail for detail in self.details}
+        """
+        Answer the run's last look at the whole repository.
+
+        :param ecr_stub: The ECR client's stubber.
+        :param changes: What changed since the first read, by image; None for an image that is gone.
+        """
         ecr_stub.add_response(
             "describe_images",
             {
                 "imageDetails": [
-                    dict(details[image], **change) for image, change in changes.items()
+                    dict(detail, **(changes.get(detail["imageDigest"]) or {}))
+                    for detail in self.details
+                    if changes.get(detail["imageDigest"], {}) is not None
                 ]
             },
             {
                 "registryId": REGISTRY,
                 "repositoryName": REPOSITORY,
-                "imageIds": [{"imageDigest": image} for image in changes],
+                "filter": {"tagStatus": "ANY", "imageStatus": "ANY"},
+                "maxResults": 1000,
             },
         )
 
@@ -824,7 +865,13 @@ class Repo:
         digests: Sequence[str],
         findings: Sequence[Dict[str, Any]],
     ) -> None:
-        """Answer ListFindings on images by digest, ten at a time: any severity, with or without a fix."""
+        """
+        Answer a read of every finding on some images, ten images at a time.
+
+        :param inspector_stub: The Inspector client's stubber.
+        :param digests: The images.
+        :param findings: Inspector's findings, on any image: the answer has those on the images asked for.
+        """
         for start in range(0, len(digests), 10):
             chunk = list(digests[start : start + 10])
             inspector_stub.add_response(
@@ -866,14 +913,16 @@ class Repo:
         ecr_stub: Stubber,
         digests: Sequence[str],
         pulls_per_read: Sequence[Dict[str, float]] = (),
+        changes_per_read: Sequence[Dict[str, Dict[str, Any]]] = (),
     ) -> None:
         """Answer the run's reads again of ``digests``: ``cleanup.RECHECK_READS`` DescribeImages calls."""
         details = {detail["imageDigest"]: detail for detail in self.details}
         for number in range(cleanup.RECHECK_READS):
             pulls = pulls_per_read[number] if number < len(pulls_per_read) else {}
+            changes = changes_per_read[number] if number < len(changes_per_read) else {}
             answers = []
             for image_digest in digests:
-                answer = dict(details[image_digest])
+                answer = dict(details[image_digest], **changes.get(image_digest, {}))
                 if image_digest in pulls:
                     answer["lastRecordedPullTime"] = days_ago(pulls[image_digest])
                 answers.append(answer)
