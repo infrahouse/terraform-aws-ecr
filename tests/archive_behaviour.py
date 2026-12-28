@@ -249,6 +249,7 @@ class ArchiveRepository:
         :param reference: A tag or a digest.
         :return: The registry's HTTP status, its error code ("" if it returned the manifest), and BatchGetImage's
             failure codes (none if it returned the image).
+        :raise ValueError: if the registry fails without an error code.
         """
         token = self.ecr.get_authorization_token()["authorizationData"][0]
         host, name = self.url.split("/", 1)
@@ -263,7 +264,7 @@ class ArchiveRepository:
             with urllib.request.urlopen(request, timeout=60) as response:
                 status, code = response.status, ""
         except urllib.error.HTTPError as error:
-            status, code = error.code, json.loads(error.read())["errors"][0]["code"]
+            status, code = error.code, self._registry_code(reference, error)
         key = "imageDigest" if reference.startswith("sha256:") else "imageTag"
         failures = [
             failure["failureCode"]
@@ -274,14 +275,36 @@ class ArchiveRepository:
         LOG.info("Pull %s: %s %s, BatchGetImage %s", reference, status, code, failures)
         return status, code, failures
 
+    @staticmethod
+    def _registry_code(reference: str, error: urllib.error.HTTPError) -> str:
+        """
+        :param reference: The tag or digest that was asked for.
+        :param error: The registry's answer.
+        :return: Its error code.
+        :raise ValueError: if it has none, as an answer from something in front of the registry.
+        """
+        body = error.read()
+        try:
+            return json.loads(body)["errors"][0]["code"]
+        except (ValueError, LookupError, TypeError) as cause:
+            raise ValueError(
+                f"Pull {reference}: HTTP {error.code} without an error code: {body[:300]!r}"
+            ) from cause
+
     def read_index(self, tag: str) -> Dict[str, str]:
         """
         :param tag: The tag of an index that BuildKit pushed.
         :return: The digests of the index, its platform image and its attestation.
+        :raise ValueError: if ECR doesn't return the index.
         """
-        image = self.ecr.batch_get_image(
+        answer = self.ecr.batch_get_image(
             repositoryName=self.name, imageIds=[{"imageTag": tag}]
-        )["images"][0]
+        )
+        if not answer.get("images"):
+            raise ValueError(
+                f"BatchGetImage returned no image for {tag}: {answer.get('failures')}"
+            )
+        image = answer["images"][0]
         digest = image["imageId"]["imageDigest"]
         manifest = json.loads(image["imageManifest"])
         made, _ = index_contents({digest: manifest}, digest)
@@ -335,13 +358,13 @@ class ArchiveRepository:
         """
         :param digest: The image's digest.
         :param storage_class: ARCHIVE or STANDARD.
-        :return: The status UpdateImageStorageClass answers with.
+        :return: The status UpdateImageStorageClass answers with, or that there is none.
         """
         status = self.ecr.update_image_storage_class(
             repositoryName=self.name,
             imageId={"imageDigest": digest},
             targetStorageClass=storage_class,
-        )["imageStatus"]
+        ).get("imageStatus", "no imageStatus")
         LOG.info("%s to %s: %s", digest, storage_class, status)
         return status
 
@@ -701,7 +724,7 @@ class ArchiveScenario:
         """
         repository, inspector = self._repository, self._inspector
         details = repository.describe()
-        assert details[archived["index"]]["imageTags"] == [self.ARCHIVED_TAG]
+        assert details[archived["index"]].get("imageTags") == [self.ARCHIVED_TAG]
         # A caller that names no status doesn't see it.
         assert repository.describe_unfiltered() == set(kept.values())
 
@@ -785,7 +808,7 @@ class ArchiveScenario:
             LOG.info("Restored: %s", detail)
             assert detail["imagePushedAt"] == pushed[digest]["imagePushedAt"]
             assert detail["lastActivatedAt"] > detail["lastArchivedAt"]
-        assert details[archived["index"]]["imageTags"] == [self.ARCHIVED_TAG]
+        assert details[archived["index"]].get("imageTags") == [self.ARCHIVED_TAG]
         self._docker.pull(f"{repository.url}:{self.ARCHIVED_TAG}")
 
         inspector.wait_for_coverage(
