@@ -100,7 +100,7 @@ REQUIRED_MODEL_FIELDS = {
 # For about five minutes after an image's first pull shows, DescribeImages answers flap: in the test account, 22% to 60%
 # of reads lost the pull time, in runs of up to 18 s. So the images judged never pulled are read again before the job
 # deletes: 13 reads, 10 s apart, a span of 2 minutes. Replayed against the reads that measured the flapping, that
-# schedule lost the pull in none of about 15,000 start times. It fits the function's 300 s timeout.
+# schedule lost the pull in none of about 15,000 start times. It fits the function's timeout, 300 s at least.
 RECHECK_READS = 13
 RECHECK_INTERVAL = 10.0
 # The status of an image the run was about to delete or archive, and ECR no longer lists.

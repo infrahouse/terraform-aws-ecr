@@ -7,6 +7,9 @@ locals {
   cleanup_enabled = var.vulnerable_image_cleanup_enabled
   # With the cleanup off, nothing is archived, so the lifecycle policy (policy.tf) gets no rule for the archive either.
   archive_superseded = local.cleanup_enabled && var.enable_vulnerable_image_cleanup_archive_superseded
+  # Seconds. To archive, a run reads every finding on the images in use or retained, twice, 100 at a time: with many
+  # images it takes longer than 300 s. 900 is the most Lambda allows.
+  cleanup_timeout = local.archive_superseded ? 900 : 300
   # Lambda function names allow letters, digits, "-" and "_"; ECR repository names may also hold "/" and ".". The hash
   # keeps two repositories whose names sanitize alike apart. At most 40 + 1 + 6 + 13 = 60 of the 64 characters.
   cleanup_function_name = join("-", [
@@ -149,7 +152,7 @@ module "vulnerable_image_cleanup" {
   lambda_source_dir          = "${path.module}/vulnerable_image_cleanup"
   source_code_files          = ["*.py"]
   handler                    = "cleanup.lambda_handler"
-  timeout                    = 300
+  timeout                    = local.cleanup_timeout
   memory_size                = 256
   alarm_emails               = var.vulnerable_image_cleanup_alarm_emails
   additional_iam_policy_arns = [aws_iam_policy.vulnerable_image_cleanup[0].arn]

@@ -347,7 +347,7 @@ variable "enable_vulnerable_image_cleanup_archive_superseded" {
 variable "vulnerable_image_cleanup_archive_retain_days" {
   description = <<-EOT
     With enable_vulnerable_image_cleanup_archive_superseded, the lifecycle policy deletes an image this many days after
-    it was archived. At least 90, the least ECR takes; ECR bills an archived image for 90 days in any case.
+    it was archived. From 90 to 2147483647, what ECR takes; ECR bills an archived image for 90 days in any case.
   EOT
   type        = number
   default     = 90
@@ -356,11 +356,13 @@ variable "vulnerable_image_cleanup_archive_retain_days" {
   validation {
     condition = (
       var.vulnerable_image_cleanup_archive_retain_days >= 90
+      && var.vulnerable_image_cleanup_archive_retain_days <= 2147483647
       && floor(var.vulnerable_image_cleanup_archive_retain_days) == var.vulnerable_image_cleanup_archive_retain_days
     )
     error_message = <<-EOT
-      vulnerable_image_cleanup_archive_retain_days must be a whole number, at least 90: ECR refuses a lifecycle rule
-      that deletes an image sooner. Got: ${var.vulnerable_image_cleanup_archive_retain_days}
+      vulnerable_image_cleanup_archive_retain_days must be a whole number from 90 to 2147483647: ECR refuses a lifecycle
+      policy with any other, and the provider deletes the old policy before it puts the new one.
+      Got: ${var.vulnerable_image_cleanup_archive_retain_days}
     EOT
   }
 }

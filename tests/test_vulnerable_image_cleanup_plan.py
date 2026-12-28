@@ -106,4 +106,4 @@ def test_plan(aws_provider_version: str, tmp_path: Path) -> None:
     """
     module = ModuleCopy(tmp_path)
     module.create(aws_provider_version)
-    assert "9 passed, 0 failed" in module.test()
+    assert "11 passed, 0 failed" in module.test()

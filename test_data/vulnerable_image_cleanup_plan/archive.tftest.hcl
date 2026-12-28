@@ -56,6 +56,10 @@ run "both_rules_off" {
     )
     error_message = "The role may archive."
   }
+  assert {
+    condition     = local.cleanup_timeout == 300
+    error_message = "The function's timeout is ${local.cleanup_timeout} s."
+  }
 }
 
 run "rule_1_alone_changes_no_policy" {
@@ -74,6 +78,10 @@ run "rule_1_alone_changes_no_policy" {
       jsonencode(data.aws_iam_policy_document.vulnerable_image_cleanup[0].statement), "UpdateImageStorageClass"
     )
     error_message = "The role may archive."
+  }
+  assert {
+    condition     = local.cleanup_timeout == 300
+    error_message = "The function's timeout is ${local.cleanup_timeout} s."
   }
 }
 
@@ -122,6 +130,10 @@ run "rule_2" {
     ] == ["Allow ecr:UpdateImageStorageClass arn:aws:ecr:us-west-2:ACCOUNT_ID:repository/test"]
     error_message = "Not the one action on this repository."
   }
+  assert {
+    condition     = local.cleanup_timeout == 900
+    error_message = "The function's timeout is ${local.cleanup_timeout} s."
+  }
 }
 
 run "rule_2_in_a_dry_run" {
@@ -142,6 +154,10 @@ run "rule_2_in_a_dry_run" {
       strcontains(jsonencode(data.aws_iam_policy_document.vulnerable_image_cleanup[0].statement), action)
     ])
     error_message = "A dry run may archive or delete."
+  }
+  assert {
+    condition     = local.cleanup_timeout == 900
+    error_message = "The function's timeout is ${local.cleanup_timeout} s."
   }
 }
 
@@ -174,6 +190,34 @@ run "rule_2_without_the_cleanup" {
     condition     = local.lifecycle_policy == data.aws_ecr_lifecycle_policy_document.repo.json
     error_message = "Nothing archives, and yet: ${local.lifecycle_policy}"
   }
+  assert {
+    condition     = local.cleanup_timeout == 300
+    error_message = "The function's timeout is ${local.cleanup_timeout} s."
+  }
+}
+
+run "the_most_days_ecr_takes_in_the_archive" {
+  command = plan
+
+  variables {
+    enable_vulnerable_image_cleanup_archive_superseded = true
+    vulnerable_image_cleanup_archive_retain_days       = 2147483647
+  }
+
+  assert {
+    condition     = strcontains(local.lifecycle_policy, "\"countNumber\":2147483647,")
+    error_message = "Not the archive's rule with 2147483647 days: ${local.lifecycle_policy}"
+  }
+}
+
+run "more_days_than_ecr_takes_in_the_archive" {
+  command = plan
+
+  variables {
+    enable_vulnerable_image_cleanup_archive_superseded = true
+    vulnerable_image_cleanup_archive_retain_days       = 2147483648
+  }
+  expect_failures = [var.vulnerable_image_cleanup_archive_retain_days]
 }
 
 run "fewer_than_90_days_in_the_archive" {
