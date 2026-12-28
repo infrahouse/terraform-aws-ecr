@@ -56,8 +56,9 @@ FIXED_BASE = (
 )
 CANDIDATE = "deployed-at-1"
 RETAINED = "pinned"
-# The function reads the candidates' pull records for two minutes before it archives. Its own timeout is 300 s.
-INVOKE_TIMEOUT = 330
+# The function reads the candidates' pull records for two minutes before it archives. Its own timeout, with the rule on.
+FUNCTION_TIMEOUT = 900
+INVOKE_TIMEOUT = FUNCTION_TIMEOUT + 30
 
 
 class ImagePair:
@@ -180,6 +181,15 @@ class CleanupFunction:
         )
         self._client.get_waiter("function_active_v2").wait(FunctionName=name)
 
+    @property
+    def timeout(self) -> int:
+        """
+        :return: How long Lambda lets it run, in seconds.
+        """
+        return self._client.get_function_configuration(FunctionName=self._name)[
+            "Timeout"
+        ]
+
     def invoke(self) -> Dict[str, Any]:
         """
         Run it, and wait for it.
@@ -281,6 +291,7 @@ def test_a_superseded_candidate_is_archived(
 
         # 2. As deployed: both images are new.
         function = CleanupFunction(boto3_session, tf_output["function_name"]["value"])
+        assert function.timeout == FUNCTION_TIMEOUT
         summary = function.invoke()
         assert summary["dry_run"] is False
         assert summary["protected"]["recent"] == summary["vulnerable"] >= 1
@@ -318,5 +329,16 @@ def test_a_superseded_candidate_is_archived(
         assert summary["protected"]["not_active"] == 0, "findings are still open"
         assert summary["candidates"] == 0
         assert repository.statuses(after) == after
+
+        # 6. What the docs say to do before a caller goes back to a version without the rule: ECR deletes an archived
+        # index, and then what it references.
+        for digest in (candidate["index"], candidate["platform"]):
+            response = repository.ecr.batch_delete_image(
+                repositoryName=repository.name, imageIds=[{"imageDigest": digest}]
+            )
+            assert response["failures"] == []
+        assert not {candidate["index"], candidate["platform"]} & set(
+            repository.describe()
+        )
     if not keep_after:
         repository.check_deleted()
