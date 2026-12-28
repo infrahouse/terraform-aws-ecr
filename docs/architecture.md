@@ -205,6 +205,11 @@ Lambda in the repository's account and Region, taken from the repository's ARN.
    the first judgement can be one of the second, with the same action. So one round is enough. Before it archives, it
    also reads again the findings of the images in use or retained, as one answer of Inspector's may miss some. Dry runs
    read again too, and each run that does logs a `recheck` line.
+
+    An image that this last list shows for the first time counts too. The function reads its manifest if it is an index,
+    and leaves every manifest it references where it is. Nobody asked Inspector about it, so its use is unknown, unless
+    a task runs it: it is never deleted or archived itself, and no rollback candidate is archived in that run. The
+    `recheck` line lists these images in `late`.
 5. **It acts.** In a dry run, it logs a `would_delete` or `would_archive` line per image and does neither. Otherwise it
    deletes or archives each image in order: the index alone first, then the manifests it referenced, level by level. A
    deletion leaves those that an index still in the repository references, an archive those that an ACTIVE index does.
@@ -232,7 +237,8 @@ manifest it references. Each kept image's log line lists its reasons:
   something that runs it (`inUseCount` above 0), or saw it in use within `vulnerable_image_cleanup_soak_days`
   (`lastInUseAt`). Or ECR recorded a pull of one of its platform images, or of a single-manifest image, within the
   soak (`lastRecordedPullTime`).
-- **`in_use_unknown`**: the function can't tell whether it is in use. See [How It Judges Use](#how-it-judges-use).
+- **`in_use_unknown`**: the function can't tell whether it is in use. See [How It Judges Use](#how-it-judges-use). An
+  image that ECR first listed during the run has it too, unless a task runs it.
 - **`recent`**: it was pushed within `vulnerable_image_cleanup_min_age_days`, so an image waiting for its pin isn't
   deleted. `enable_vulnerable_image_cleanup_min_age_newer_only` narrows this: see
   [The Two Opt-In Rules](#the-two-opt-in-rules).
@@ -240,7 +246,7 @@ manifest it references. Each kept image's log line lists its reasons:
   pull time are those from before the archive, so no other reason would say that someone just asked for it. One that ECR
   shows as archived once and ACTIVE now, without the time of its restore, stays `restored`: its age can't be counted.
 - **`not_active`**: it isn't ACTIVE: it is archived, or being restored. The lifecycle's other rules select ACTIVE images
-  only, too. Or it was a candidate, and one of its manifests was gone at the last look (`NOT_LISTED`).
+  only, too. Or a manifest of it was gone at the last look (`NOT_LISTED`).
 - **`in_archived_index`**: an index in the archive may reference it, or a manifest of it that someone restored, and the
   function can't, or may not, archive it. See
   [Archives and Restores That Stopped Halfway](#archives-and-restores-that-stopped-halfway).
@@ -345,7 +351,9 @@ use or retained, every image does.
 **`enable_vulnerable_image_cleanup_archive_superseded`** is about rollback candidates. One is superseded when Inspector
 reports a vulnerability on it, by the cleanup's severity and with a fix, that it reports on no image in use or retained,
 whatever its severity or fix there. A superseded candidate that nothing else protects is archived. One whose
-vulnerabilities the deployed image has too is kept: its fix isn't deployed.
+vulnerabilities the deployed image has too is kept: its fix isn't deployed. Vulnerabilities are compared by their id. A
+finding without one still makes an image vulnerable, and the log shows its title or its ARN, but it never says that a
+fix is deployed.
 
 The image that a deployment replaced is in use through its soak, `vulnerable_image_cleanup_soak_days`. Until it ends,
 that image and its vulnerabilities count as deployed, so neither it nor an older candidate with the same ones is
@@ -359,9 +367,11 @@ images it may touch, and a restore brings them back.
 
 The rule fails closed. No candidate is superseded in a run when no image is in use or retained, when the use of any
 ACTIVE image is unknown, or when the findings of an image in use or retained aren't all known: Inspector has no
-coverage record of one of its platform images, its scan isn't `ACTIVE` with the reason `SUCCESSFUL`, its index
-references a manifest that ECR's list of images doesn't have, the image is in the archive, or it came into use during
-the run. Nor is a candidate superseded whose own index references such a manifest. The summary's
+coverage record of one of its platform images, its scan isn't `ACTIVE` with the reason `SUCCESSFUL`, a finding on it has
+no vulnerability id, its index references a manifest that ECR's list of images doesn't have, or it came into use during
+the run. Nor are they known when a manifest of it isn't ACTIVE, at first or at the last look, whatever Inspector's
+records still say: Inspector scans no image in the archive. An image pushed during the run has an unknown use. And no
+candidate is superseded whose own index references a manifest that ECR doesn't list. The summary's
 `not_superseded_because` gives the first ten of these.
 
 ### The Archive
@@ -426,6 +436,8 @@ When the function can't judge, it deletes and archives nothing:
   [stays ACTIVE](troubleshooting.md#an-archive-failed-part-way). An `archived` line lists only what ECR archived, and an
   image that was gone altogether is logged as `already_deleted` and not counted.
 - A candidate with a manifest that is gone at the last look is kept, and the next run judges what is left.
+- An index that the last look shows for the first time, and whose manifest ECR doesn't return, fails the run: it may
+  reference a manifest of a candidate.
 
 The function then fails, and the error alarm emails `vulnerable_image_cleanup_alarm_emails`.
 

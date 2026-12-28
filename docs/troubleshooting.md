@@ -183,7 +183,8 @@ Put the tag that the running service or task uses in `retain_tags`. Do it before
 can't be undone. Before it decides, the cleanup reads the pull records of every candidate's platform images again, 13
 times over two minutes, then the running ECS tasks, and last every image's tags and status once more. The `recheck` line
 shows whose pull records it read, the newer pulls it found and the candidates it dropped, and `pulled_on_recheck` and
-`dropped_on_recheck` count them. A dropped candidate's `kept` line says why.
+`dropped_on_recheck` count them. A dropped candidate's `kept` line says why. `late` has the images that only the last
+look showed: none of them is deleted or archived in that run.
 
 ### A Run Deletes Fewer Images Than It Could
 
@@ -199,14 +200,23 @@ With `enable_vulnerable_image_cleanup_archive_superseded` on, and the fix deploy
   use or retained, so it archived none. It lists the images and what is missing. Most often Inspector doesn't scan one
   of them: `Inspector's scan is INACTIVE/...` gives its reason, such as an unsupported operating system or a scan that
   expired. The retained image of a tool nobody rebuilds blocks the rule the same way: drop its tag from `retain_tags`,
-  or rebuild it. `its use is unknown` is [the case above](#an-image-is-kept-as-in_use_unknown). `it references ...,
-  which ECR's list of images doesn't have` is an index with a manifest missing: push that image again.
+  or rebuild it. The others:
+    - `its use is unknown` is [the case above](#an-image-is-kept-as-in_use_unknown). With `as ECR first listed it during
+      the run`, someone pushed it while the function ran: the next run judges it.
+    - `it references ..., which ECR's list of images doesn't have` is an index with a manifest missing: push that image
+      again.
+    - `... is ARCHIVED, so Inspector doesn't scan it`, or `ACTIVATING`, is an image in use or retained that is in the
+      archive. [Restore it](#restore-an-archived-image), or drop its tag from `retain_tags`. With `NOT_LISTED`, it was
+      deleted during the run.
+    - `Inspector gives no vulnerability id for a finding on it`: that finding may be any vulnerability, also one of the
+      candidate's. The rule waits until Inspector closes the finding or gives it an id.
 - **Its `kept` line has another reason** beside `rollback_candidate`: `recent` for a week after its push, unless
   `enable_vulnerable_image_cleanup_min_age_newer_only` is on; `in_use` through the soak; `restored`; or
   [`in_archived_index`](#an-image-is-kept-as-in_archived_index).
 - **Its `fixed_vulnerabilities` is empty.** An image in use or retained has every one of its vulnerabilities too. The
   fix isn't deployed everywhere: look for an old image that a scheduled task pins, or a service that wasn't
-  redeployed.
+  redeployed. A finding to which Inspector gave no vulnerability id is never among them: `vulnerabilities` shows its
+  title or its ARN.
 - **`fixed_vulnerabilities` names some, and `rollback_candidate` is its only reason.** ECR doesn't list a manifest that
   its index references, so what uses it isn't known.
 
@@ -227,22 +237,30 @@ takes 18 to 25 minutes.
         --query 'imageDetails[].[imagePushedAt,imageDigest,join(`,`,imageTags||`[]`)]' --output text | sort
     ```
 
-3. Restore every one of its manifests that this list has, the platform image and the attestation, but not the index
-   yet. One that isn't in the list is ACTIVE already:
+3. Look up the status of the index and of every manifest, by digest:
+
+    ```bash
+    aws ecr describe-images --repository-name my-service --filter tagStatus=ANY,imageStatus=ANY --output text \
+      --query 'imageDetails[?contains(`["sha256:<index>","sha256:<manifest>"]`,imageDigest)].[imageDigest,imageStatus]'
+    ```
+
+    - `ARCHIVED`: restore it, in the next steps.
+    - `ACTIVATING`: it is on its way back. Don't restore it again, only wait for it.
+    - `ACTIVE`: it needs nothing.
+    - **Not in the answer:** it was deleted, by the lifecycle policy
+      (`vulnerable_image_cleanup_archive_retain_days` after the archive) or by hand, and nothing brings it back. If the
+      index or a manifest is missing, stop here: don't restore the rest. Push the same image again from a registry that
+      still has it, or build that version again and deploy the new digest.
+
+4. Restore every manifest that is `ARCHIVED`, the platform image and the attestation, but not the index yet:
 
     ```bash
     aws ecr update-image-storage-class --repository-name my-service --image-id imageDigest=sha256:<manifest> \
         --target-storage-class STANDARD
     ```
 
-4. Wait until they are ACTIVE, 9 to 16 minutes. They are `ACTIVATING` on the way:
-
-    ```bash
-    aws ecr describe-images --repository-name my-service --filter tagStatus=ANY,imageStatus=ANY \
-        --query 'imageDetails[?imageStatus!=`ARCHIVED`].[imageDigest,imageStatus]' --output text
-    ```
-
-5. Restore the index with the same command as in step 3, and wait again.
+5. Repeat step 3 until it shows every manifest as `ACTIVE`, 9 to 16 minutes. They are `ACTIVATING` on the way.
+6. Restore the index with the command of step 4, if it is `ARCHIVED`, and repeat step 3 until it is `ACTIVE` too.
 
 The cleanup protects the restored image for `vulnerable_image_cleanup_min_age_days` from the restore, and leaves a
 restore in progress alone. Inspector scans the image, and reports its findings again.

@@ -74,7 +74,8 @@ are defined in `locals.tf` and merged onto the ECR repository.
   sees no change to the environment.
 - **vulnerable_image_cleanup/cleanup.py**: the handler and the AWS I/O:
   reads ECR (every image, every ACTIVE index's manifest, the
-  repository's and the registry's policies), Inspector (findings, coverage), ECS (every
+  repository's and the registry's policies), Inspector (findings,
+  coverage), ECS (every
   cluster's running tasks; every service's deployed task definitions,
   current deployment and service revisions, each service's in requests
   of their own, as ECS refuses a DescribeServiceDeployments or
@@ -115,7 +116,10 @@ The rules, which must stay right:
   `PASSED_OVER_MIN_AGE`, a day. No other reason changes.
 - `archive_superseded` (opt-in): a unit whose only reason is
   `rollback_candidate` is archived when Inspector reports a qualifying
-  vulnerability on it that no unit in use or retained has. The soak is
+  vulnerability on it that no unit in use or retained has, by
+  `vulnerabilityId` only (`Evidence.vulnerability_id_of`): a finding's
+  title or ARN (`vulnerability_of`) is for the log, and never shows a fix.
+  The soak is
   part of "in use"; the finding has no clock of its own (review of PR
   32). Those units' findings are read by themselves (`DeployedFindings`:
   any severity and fix, suppressed too), before deciding and again after
@@ -124,9 +128,11 @@ The rules, which must stay right:
   unit's use is unknown (an archived one's doesn't count: Inspector may
   give no in-use data for it, and the rule would stop itself), or a unit
   in use or retained has a runnable manifest that isn't scanned
-  (`SCANNED`) or whose findings weren't read, or references a digest
-  DescribeImages didn't list (`Repository.unlisted`); nor a unit that
-  references such a digest itself.
+  (`SCANNED`), whose findings weren't read or one of whose findings has
+  no id, has any manifest that isn't ACTIVE (whatever Inspector's records
+  still say), or references a digest DescribeImages didn't list
+  (`Repository.unlisted`); nor a unit that references such a digest
+  itself.
 - Archived images: ECR returns no manifest of one that isn't ACTIVE
   (BatchGetImage answers `ImageInaccessible`), so only ACTIVE ones are
   read; the others are kept, and logged. `Repository.unread` holds the
@@ -195,8 +201,12 @@ The rules, which must stay right:
   (`ImagesAgain.read_all`: roots, attestations and archived indexes
   too), and judges again. A pull, a tag, a time or a changed status that
   any read showed counts, though a later one doesn't show it
-  (`Repository.with_details`); a candidate no longer listed is
-  `NOT_LISTED`, so kept. What the reads show must only protect: with
+  (`Repository.with_details`); an image no longer listed is `NOT_LISTED`,
+  so not ACTIVE. One that only the last look shows (`Repository.late`)
+  is judged too, its index's manifest read then: a unit with one has an
+  unknown use unless a task runs it, so it is never a candidate, nothing
+  is superseded, and the manifests it shares stay. What the reads show
+  must only protect: with
   `plan(earlier=...)` a unit keeps every reason it had, is superseded
   only if it was, and keeps the archived indexes that may hold it, so
   every second-plan candidate is a first-plan one with the same action,
@@ -234,7 +244,9 @@ saying:
   platform images and the attestation, must be ACTIVE first, those of
   the `archived` line's `kept_for_another_index` included, as a later
   run may have archived them; then the index. ECR refuses another order.
-  18 to 25 minutes in all, 9 to 16 for each of the two steps.
+  18 to 25 minutes in all, 9 to 16 for each of the two steps. Look up
+  each digest's status first (`imageStatus=ANY`): restore an ARCHIVED
+  one, wait for an ACTIVATING one, and stop if one is missing.
 - After a restore, two things protect differently. The cleanup keeps the
   image for the least age from `lastActivatedAt` (`restored`), whichever
   rule is on. The lifecycle policy goes by the original push time: at

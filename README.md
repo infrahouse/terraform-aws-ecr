@@ -408,10 +408,13 @@ answers flap for about five minutes: one read shows the pull, the next
 may not. So before it deletes, or in a dry run logs, the job reads again
 the pull records of every candidate's platform images, 13 times, 10
 seconds apart, and then the running ECS tasks, to catch a task that
-started during the run. If a read shows a newer pull or a task that runs
-an image, it judges the image again with it, and keeps it. Each run logs
-a `"recheck"` line with what it read again, the pulls it found and the
-candidates it dropped, and the summary counts them (`pulled_on_recheck`,
+started during the run. Last it lists the whole repository once more, for
+a tag, a restore, an archive or a push that came meanwhile. If a read
+shows a newer pull, a task that runs an image, or such a change, it
+judges again with it, which only ever keeps more. Each run logs a
+`"recheck"` line with what it read again, the pulls it found, the
+candidates it dropped and the images it hadn't seen before (`late`), and
+the summary counts the first two (`pulled_on_recheck`,
 `dropped_on_recheck`).
 
 Inspector's scans record no pull. The job's own reads record one on
@@ -474,8 +477,9 @@ the first rule is on too).
 When the job doesn't know all the findings of the images in use or
 retained, it archives no candidate in that run, and the summary's
 `not_superseded_because` says why: no image is in use or retained, the
-use of an ACTIVE image is unknown, Inspector hasn't scanned one, ECR
-doesn't list one of its manifests, or a retained image is itself in the
+use of an ACTIVE image is unknown (also of one pushed during the run),
+Inspector hasn't scanned one or gives no vulnerability id for a finding
+on it, ECR doesn't list one of its manifests, or one is itself in the
 archive.
 
 Inspector reports a new vulnerability image by image. A run in between,
@@ -508,17 +512,25 @@ ECR restores the manifests first, then the index, and refuses any other
 order: every manifest the index references must be ACTIVE. The image's
 `archived` line in the log has them: in `digests`, the index first, and
 in `kept_for_another_index`, those another index needed then. A later run
-may have archived the second kind with that other index, so look at the
-status of both:
+may have archived the second kind with that other index, so look up the
+status of every one, by digest, before each step:
+
+- `ARCHIVED`: restore it;
+- `ACTIVATING`: it is on its way back, so only wait for it;
+- `ACTIVE`: it needs nothing;
+- not in the answer: it was deleted. Stop there, as nothing brings it
+  back: push the same image again from a registry that still has it, or
+  build that version again.
 
 ```bash
 REPOSITORY=my-service
 aws ecr describe-images --repository-name "$REPOSITORY" --filter tagStatus=ANY,imageStatus=ANY \
-    --query 'imageDetails[].[imageDigest,imageStatus]' --output text
-# Every manifest of the line that is ARCHIVED, but the index: the platform image and the attestation.
+    --query 'imageDetails[?contains(`["sha256:<index>","sha256:<manifest>"]`,imageDigest)].[imageDigest,imageStatus]' \
+    --output text
+# Every manifest that is ARCHIVED, but the index: the platform image and the attestation.
 aws ecr update-image-storage-class --repository-name "$REPOSITORY" \
     --image-id imageDigest=sha256:<manifest> --target-storage-class STANDARD
-# Look again until each of them is ACTIVE, 9 to 16 minutes. Then the index, which takes as long again.
+# Look again until every manifest is ACTIVE, 9 to 16 minutes. Then the index, if ARCHIVED, which takes as long again.
 aws ecr update-image-storage-class --repository-name "$REPOSITORY" \
     --image-id imageDigest=sha256:<index> --target-storage-class STANDARD
 ```
