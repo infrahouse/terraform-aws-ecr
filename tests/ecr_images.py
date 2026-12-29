@@ -151,7 +151,7 @@ def push_synthetic_platform(
 
 
 def push_synthetic_index(
-    ecr: Any, repository: str, name: str, tag: str
+    ecr: Any, repository: str, name: str, tag: Optional[str]
 ) -> Dict[str, str]:
     """
     Push an index as BuildKit does, without Docker: a platform image with one tiny layer and no OS, so Inspector
@@ -206,7 +206,7 @@ def push_synthetic_index(
 def push_index(
     ecr: Any,
     repository: str,
-    tag: str,
+    tag: Optional[str],
     platforms: Sequence[Dict[str, Any]],
     attestations: Sequence[Tuple[Dict[str, Any], str]] = (),
 ) -> str:

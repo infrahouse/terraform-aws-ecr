@@ -212,9 +212,9 @@ class ArchiveRepository:
 
     def expiring(self, count: int, timeout: float) -> Set[str]:
         """
-        Preview the module's lifecycle policy with another rollback candidate count.
+        Preview the module's lifecycle policy, which must have one rule, a count, with another count.
 
-        :param count: How many rollback candidates the rule keeps.
+        :param count: How many images the rule keeps.
         :param timeout: How long to wait for the preview, in seconds.
         :return: The digests it would delete.
         :raise ValueError: if the preview fails.
@@ -235,6 +235,10 @@ class ArchiveRepository:
         while True:
             preview = self.ecr.get_lifecycle_policy_preview(repositoryName=self.name)
             deadline.check(f"the preview {preview['status']}")
+            # Previews follow each other: one of another count isn't the answer.
+            if json.loads(preview["lifecyclePolicyText"]) != policy:
+                deadline.sleep(5)
+                continue
             if preview["status"] == "COMPLETE":
                 break
             if preview["status"] != "IN_PROGRESS":
