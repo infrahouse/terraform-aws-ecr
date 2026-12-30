@@ -155,7 +155,8 @@ class UntaggedScenario:
 
     def _push(self) -> None:
         """
-        Push the images, each manifest at least a second after the one before it: ECR gives push times in seconds.
+        Push the images, each manifest at least a second after the one before it, so that ECR can't take two of them
+        for equally old.
         """
         ecr = self._repository.ecr
         ecr.meta.events.register(
