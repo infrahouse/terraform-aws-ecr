@@ -19,6 +19,7 @@ from typing import (
     Iterator,
     List,
     Mapping,
+    Optional,
     Sequence,
     Set,
     Tuple,
@@ -499,24 +500,30 @@ class InspectorReader:
         self._repository = repository
         self._repository_arn = repository_arn
 
-    def findings(self, digest: str) -> Dict[str, Dict[str, Any]]:
+    def findings(
+        self, digest: str, status: Optional[str] = None
+    ) -> Dict[str, Dict[str, Any]]:
         """
         :param digest: A platform image's digest.
-        :return: The HIGH and CRITICAL findings on it in this repository, whatever their status, by ARN.
+        :param status: Ask Inspector only for the findings with this status. None asks for all.
+        :return: The HIGH and CRITICAL findings on it in this repository, by ARN.
         """
+        criteria = {
+            "ecrImageRepositoryName": [
+                {"comparison": "EQUALS", "value": self._repository}
+            ],
+            "ecrImageHash": [{"comparison": "EQUALS", "value": digest}],
+            "severity": [
+                {"comparison": "EQUALS", "value": severity}
+                for severity in self.SEVERITIES
+            ],
+        }
+        if status is not None:
+            criteria["findingStatus"] = [{"comparison": "EQUALS", "value": status}]
         return {
             finding["findingArn"]: finding
             for page in self._client.get_paginator("list_findings").paginate(
-                filterCriteria={
-                    "ecrImageRepositoryName": [
-                        {"comparison": "EQUALS", "value": self._repository}
-                    ],
-                    "ecrImageHash": [{"comparison": "EQUALS", "value": digest}],
-                    "severity": [
-                        {"comparison": "EQUALS", "value": severity}
-                        for severity in self.SEVERITIES
-                    ],
-                }
+                filterCriteria=criteria
             )
             for finding in page["findings"]
         }
@@ -525,21 +532,26 @@ class InspectorReader:
         self, digest: str, arns: Collection[str], timeout: float
     ) -> None:
         """
-        Wait until Inspector has shown each finding as CLOSED, and shows none as ACTIVE. A finding that is only missing
-        isn't closed. One that was CLOSED on an earlier read and is missing now is.
+        Wait until Inspector has shown each finding as CLOSED, and shows none as ACTIVE on three reads in a row. A
+        finding that is only missing isn't closed. One that was CLOSED on an earlier read and is missing now is.
+
+        Each read asks twice: for the findings of every status, and for the ACTIVE ones only, as the cleanup does.
+        Inspector has answered the second with a finding that the first had shown as CLOSED two seconds before.
 
         :param digest: The platform image's digest.
         :param arns: The findings that were ACTIVE on it.
         :param timeout: How long to wait, in seconds.
         :raise ValueError: if there are no findings to wait for.
-        :raise TimeoutError: if one isn't CLOSED in time.
+        :raise TimeoutError: if one isn't CLOSED in time, or Inspector goes on showing one as ACTIVE.
         """
         if not arns:
             raise ValueError(f"{digest} had no ACTIVE findings that could close")
         deadline = Deadline(timeout)
         closed: Set[str] = set()
+        agreed = 0
         while True:
             statuses = self._statuses(digest)
+            still_active = self.findings(digest, "ACTIVE")
             closed |= {arn for arn, status in statuses.items() if status == "CLOSED"}
             left = {
                 arn: statuses.get(arn, "missing") for arn in arns if arn not in closed
@@ -547,15 +559,18 @@ class InspectorReader:
             left.update(
                 {arn: status for arn, status in statuses.items() if status != "CLOSED"}
             )
+            left.update(dict.fromkeys(still_active, "ACTIVE"))
+            agreed = 0 if left else agreed + 1
             LOG.info(
-                "After %d s: %d of %d seen CLOSED, %d left",
+                "After %d s: %d of %d seen CLOSED, %d left, %d of them only when asked for the ACTIVE ones",
                 deadline.elapsed,
                 len(closed.intersection(arns)),
                 len(arns),
                 len(left),
+                len([arn for arn in still_active if statuses.get(arn) != "ACTIVE"]),
             )
-            deadline.check(f"not CLOSED: {left}")
-            if not left:
+            deadline.check(f"{agreed} reads in a row with none left. Left: {left}")
+            if agreed == 3:
                 return
             deadline.sleep(20)
 
