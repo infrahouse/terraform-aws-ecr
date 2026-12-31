@@ -217,7 +217,7 @@ class ArchiveRepository:
         :param count: How many images the rule keeps.
         :param timeout: How long to wait for the preview, in seconds.
         :return: The digests it would delete.
-        :raise ValueError: if the preview fails.
+        :raise ValueError: if the preview fails, or is more than one page of images to delete.
         :raise TimeoutError: if it doesn't complete in time.
         """
         policy = json.loads(
@@ -245,7 +245,28 @@ class ArchiveRepository:
                 raise ValueError(f"The preview ended as {preview['status']}")
             deadline.sleep(5)
         LOG.info("The lifecycle would delete %s", preview["previewResults"])
-        return {result["imageDigest"] for result in preview["previewResults"]}
+        return self._expired(preview)
+
+    @staticmethod
+    def _expired(preview: Mapping[str, Any]) -> Set[str]:
+        """
+        :param preview: A complete preview, as ECR answered.
+        :return: The digests it would delete.
+        :raise ValueError: if ECR has another page of it, or would do anything but delete one of its images.
+        """
+        # A test's repository holds far fewer images than a page does, so a second page is a surprise, not a routine.
+        if preview.get("nextToken"):
+            raise ValueError("The preview has another page, which wasn't read")
+        actions = {
+            result["imageDigest"]: result.get("action", {}).get("type")
+            for result in preview["previewResults"]
+        }
+        others = {
+            digest: action for digest, action in actions.items() if action != "EXPIRE"
+        }
+        if others:
+            raise ValueError(f"The preview has actions other than EXPIRE: {others}")
+        return set(actions)
 
     def pull_answers(self, reference: str) -> Tuple[int, str, List[str]]:
         """

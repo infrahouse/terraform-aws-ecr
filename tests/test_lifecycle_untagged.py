@@ -8,12 +8,12 @@ two are untagged. The test pushes one synthetic image of each shape, and preview
 1. Every untagged ACTIVE manifest takes one of the places the rule keeps, by its push time, newest first. So do the
    platform image and the attestation of an index that is in the repository, tagged or archived. An archived manifest
    takes none.
-2. The rule expires the ones without a place, but not one that an index references, ACTIVE or ARCHIVED, unless it expires
-   that index too.
+2. The rule expires the ones without a place, but not one that an index references, ACTIVE or ARCHIVED, unless it
+   expires that index too.
 3. It expires nothing newer in place of a manifest it can't expire. So it can keep more than its count.
 
-A preview expires nothing. What ECR's real passes did with these shapes, and with those that a test can't wait for, is in
-the description of the pull request that added this test.
+A preview expires nothing. What ECR's real passes did with these shapes, and with those that a test can't wait for, is
+in the description of the pull request that added this test.
 """
 
 import json
@@ -53,7 +53,7 @@ class UntaggedScenario:
     ARCHIVE_TIMEOUT = 120
     PREVIEW_TIMEOUT = 300
     CHILDREN = ("platform", "attestation")
-    GONE = "not in DescribeImages"
+    GONE = "gone"
     STATUSES = {
         "untagged.platform": ACTIVE,
         "untagged.attestation": ACTIVE,
@@ -119,19 +119,21 @@ class UntaggedScenario:
 
     def _check_shapes(self) -> None:
         """
-        Check every manifest's status, its tags, and that they were pushed one after the other, as the rule goes by it.
+        Check in one listing that the repository holds the manifests the test left there and no other, and each one's
+        status, its tags, and that they were pushed one after the other, as the rule goes by it.
         """
-        statuses = self._repository.statuses(self._digests.values())
-        assert {
-            name: statuses[digest] for name, digest in self._digests.items()
-        } == self.STATUSES
         details = self._repository.describe()
+        unknown = set(details) - set(self._digests.values())
+        assert not unknown, "manifests the test didn't push"
         present = {
             name: details[digest]
             for name, digest in self._digests.items()
             if digest in details
         }
-        assert len(details) == len(present), "a manifest the test didn't push"
+        statuses = {name: detail["imageStatus"] for name, detail in present.items()}
+        assert {
+            name: statuses.get(name, self.GONE) for name in self._digests
+        } == self.STATUSES
         assert {
             name: detail["imageTags"]
             for name, detail in present.items()
