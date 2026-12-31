@@ -223,7 +223,7 @@ class ArchiveRepository:
         :param timeout: How long to wait for the preview, in seconds.
         :return: The digests it would delete.
         :raise ValueError: if the preview fails, or is more than one page of images to delete.
-        :raise TimeoutError: if it doesn't complete in time.
+        :raise TimeoutError: if it doesn't complete in time, or if ECR goes on showing the preview of another policy.
         """
         policy = json.loads(
             self.ecr.get_lifecycle_policy(repositoryName=self.name)[
@@ -239,11 +239,15 @@ class ArchiveRepository:
         deadline = Deadline(timeout)
         while True:
             preview = self.ecr.get_lifecycle_policy_preview(repositoryName=self.name)
-            deadline.check(f"the preview {preview['status']}")
-            # Previews follow each other: one of another count isn't the answer.
-            if json.loads(preview["lifecyclePolicyText"]) != policy:
+            # Previews follow each other: one of another policy isn't the answer, whatever its status.
+            shown = json.loads(preview["lifecyclePolicyText"])
+            if shown != policy:
+                deadline.check(
+                    f"still the preview of another policy, {preview['status']}: {shown}. Asked for: {policy}"
+                )
                 deadline.sleep(5)
                 continue
+            deadline.check(f"the preview {preview['status']}")
             if preview["status"] == "COMPLETE":
                 break
             if preview["status"] != "IN_PROGRESS":
