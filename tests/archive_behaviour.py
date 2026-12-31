@@ -19,6 +19,7 @@ from typing import (
     Iterator,
     List,
     Mapping,
+    Optional,
     Sequence,
     Set,
     Tuple,
@@ -188,15 +189,20 @@ class ArchiveRepository:
     def describe(self) -> Dict[str, Dict[str, Any]]:
         """
         :return: DescribeImages' details of every image, whatever its status, by digest.
+        :raise ValueError: if the listing contradicts itself: one image twice, with different details.
         """
-        return {
-            detail["imageDigest"]: detail
-            for page in self.ecr.get_paginator("describe_images").paginate(
-                repositoryName=self.name,
-                filter={"tagStatus": "ANY", "imageStatus": "ANY"},
-            )
-            for detail in page["imageDetails"]
-        }
+        details: Dict[str, Dict[str, Any]] = {}
+        for page in self.ecr.get_paginator("describe_images").paginate(
+            repositoryName=self.name,
+            filter={"tagStatus": "ANY", "imageStatus": "ANY"},
+        ):
+            for detail in page["imageDetails"]:
+                first = details.setdefault(detail["imageDigest"], detail)
+                if first != detail:
+                    raise ValueError(
+                        f"One listing shows an image as {first} and as {detail}"
+                    )
+        return details
 
     def describe_unfiltered(self) -> Set[str]:
         """
@@ -212,13 +218,13 @@ class ArchiveRepository:
 
     def expiring(self, count: int, timeout: float) -> Set[str]:
         """
-        Preview the module's lifecycle policy with another rollback candidate count.
+        Preview the module's lifecycle policy, which must have one rule, a count, with another count.
 
-        :param count: How many rollback candidates the rule keeps.
+        :param count: How many images the rule keeps.
         :param timeout: How long to wait for the preview, in seconds.
         :return: The digests it would delete.
-        :raise ValueError: if the preview fails.
-        :raise TimeoutError: if it doesn't complete in time.
+        :raise ValueError: if the preview fails, or is more than one page of images to delete.
+        :raise TimeoutError: if it doesn't complete in time, or if ECR goes on showing the preview of another policy.
         """
         policy = json.loads(
             self.ecr.get_lifecycle_policy(repositoryName=self.name)[
@@ -234,6 +240,14 @@ class ArchiveRepository:
         deadline = Deadline(timeout)
         while True:
             preview = self.ecr.get_lifecycle_policy_preview(repositoryName=self.name)
+            # Previews follow each other: one of another policy isn't the answer, whatever its status.
+            shown = json.loads(preview["lifecyclePolicyText"])
+            if shown != policy:
+                deadline.check(
+                    f"still the preview of another policy, {preview['status']}: {shown}. Asked for: {policy}"
+                )
+                deadline.sleep(5)
+                continue
             deadline.check(f"the preview {preview['status']}")
             if preview["status"] == "COMPLETE":
                 break
@@ -241,7 +255,25 @@ class ArchiveRepository:
                 raise ValueError(f"The preview ended as {preview['status']}")
             deadline.sleep(5)
         LOG.info("The lifecycle would delete %s", preview["previewResults"])
-        return {result["imageDigest"] for result in preview["previewResults"]}
+        return self._expired(preview)
+
+    @staticmethod
+    def _expired(preview: Mapping[str, Any]) -> Set[str]:
+        """
+        :param preview: A complete preview, as ECR answered.
+        :return: The digests it would delete.
+        :raise ValueError: if ECR has another page of it, or would do anything but delete one of its images.
+        """
+        # A test's repository holds far fewer images than a page does, so a second page is a surprise, not a routine.
+        if preview.get("nextToken"):
+            raise ValueError("The preview has another page, which wasn't read")
+        expired = set()
+        for result in preview["previewResults"]:
+            digest, action = result["imageDigest"], result.get("action", {}).get("type")
+            if action != "EXPIRE":
+                raise ValueError(f"The preview's action for {digest} is {action}")
+            expired.add(digest)
+        return expired
 
     def pull_answers(self, reference: str) -> Tuple[int, str, List[str]]:
         """
@@ -468,24 +500,30 @@ class InspectorReader:
         self._repository = repository
         self._repository_arn = repository_arn
 
-    def findings(self, digest: str) -> Dict[str, Dict[str, Any]]:
+    def findings(
+        self, digest: str, status: Optional[str] = None
+    ) -> Dict[str, Dict[str, Any]]:
         """
         :param digest: A platform image's digest.
-        :return: The HIGH and CRITICAL findings on it in this repository, whatever their status, by ARN.
+        :param status: Ask Inspector only for the findings with this status. None asks for all.
+        :return: The HIGH and CRITICAL findings on it in this repository, by ARN.
         """
+        criteria = {
+            "ecrImageRepositoryName": [
+                {"comparison": "EQUALS", "value": self._repository}
+            ],
+            "ecrImageHash": [{"comparison": "EQUALS", "value": digest}],
+            "severity": [
+                {"comparison": "EQUALS", "value": severity}
+                for severity in self.SEVERITIES
+            ],
+        }
+        if status is not None:
+            criteria["findingStatus"] = [{"comparison": "EQUALS", "value": status}]
         return {
             finding["findingArn"]: finding
             for page in self._client.get_paginator("list_findings").paginate(
-                filterCriteria={
-                    "ecrImageRepositoryName": [
-                        {"comparison": "EQUALS", "value": self._repository}
-                    ],
-                    "ecrImageHash": [{"comparison": "EQUALS", "value": digest}],
-                    "severity": [
-                        {"comparison": "EQUALS", "value": severity}
-                        for severity in self.SEVERITIES
-                    ],
-                }
+                filterCriteria=criteria
             )
             for finding in page["findings"]
         }
@@ -494,21 +532,26 @@ class InspectorReader:
         self, digest: str, arns: Collection[str], timeout: float
     ) -> None:
         """
-        Wait until Inspector has shown each finding as CLOSED, and shows none as ACTIVE. A finding that is only missing
-        isn't closed. One that was CLOSED on an earlier read and is missing now is.
+        Wait until Inspector has shown each finding as CLOSED, and shows none as ACTIVE on three reads in a row. A
+        finding that is only missing isn't closed. One that was CLOSED on an earlier read and is missing now is.
+
+        Each read asks twice: for the findings of every status, and for the ACTIVE ones only, as the cleanup does.
+        Inspector has answered the second with a finding that the first had shown as CLOSED two seconds before.
 
         :param digest: The platform image's digest.
         :param arns: The findings that were ACTIVE on it.
         :param timeout: How long to wait, in seconds.
         :raise ValueError: if there are no findings to wait for.
-        :raise TimeoutError: if one isn't CLOSED in time.
+        :raise TimeoutError: if one isn't CLOSED in time, or Inspector goes on showing one as ACTIVE.
         """
         if not arns:
             raise ValueError(f"{digest} had no ACTIVE findings that could close")
         deadline = Deadline(timeout)
         closed: Set[str] = set()
+        agreed = 0
         while True:
             statuses = self._statuses(digest)
+            still_active = self.findings(digest, "ACTIVE")
             closed |= {arn for arn, status in statuses.items() if status == "CLOSED"}
             left = {
                 arn: statuses.get(arn, "missing") for arn in arns if arn not in closed
@@ -516,15 +559,18 @@ class InspectorReader:
             left.update(
                 {arn: status for arn, status in statuses.items() if status != "CLOSED"}
             )
+            left.update(dict.fromkeys(still_active, "ACTIVE"))
+            agreed = 0 if left else agreed + 1
             LOG.info(
-                "After %d s: %d of %d seen CLOSED, %d left",
+                "After %d s: %d of %d seen CLOSED, %d left, %d of them only when asked for the ACTIVE ones",
                 deadline.elapsed,
                 len(closed.intersection(arns)),
                 len(arns),
                 len(left),
+                len([arn for arn in still_active if statuses.get(arn) != "ACTIVE"]),
             )
-            deadline.check(f"not CLOSED: {left}")
-            if not left:
+            deadline.check(f"{agreed} reads in a row with none left. Left: {left}")
+            if agreed == 3:
                 return
             deadline.sleep(20)
 
