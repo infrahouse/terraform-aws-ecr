@@ -188,15 +188,20 @@ class ArchiveRepository:
     def describe(self) -> Dict[str, Dict[str, Any]]:
         """
         :return: DescribeImages' details of every image, whatever its status, by digest.
+        :raise ValueError: if the listing contradicts itself: one image twice, with different details.
         """
-        return {
-            detail["imageDigest"]: detail
-            for page in self.ecr.get_paginator("describe_images").paginate(
-                repositoryName=self.name,
-                filter={"tagStatus": "ANY", "imageStatus": "ANY"},
-            )
-            for detail in page["imageDetails"]
-        }
+        details: Dict[str, Dict[str, Any]] = {}
+        for page in self.ecr.get_paginator("describe_images").paginate(
+            repositoryName=self.name,
+            filter={"tagStatus": "ANY", "imageStatus": "ANY"},
+        ):
+            for detail in page["imageDetails"]:
+                first = details.setdefault(detail["imageDigest"], detail)
+                if first != detail:
+                    raise ValueError(
+                        f"One listing shows an image as {first} and as {detail}"
+                    )
+        return details
 
     def describe_unfiltered(self) -> Set[str]:
         """
@@ -257,16 +262,13 @@ class ArchiveRepository:
         # A test's repository holds far fewer images than a page does, so a second page is a surprise, not a routine.
         if preview.get("nextToken"):
             raise ValueError("The preview has another page, which wasn't read")
-        actions = {
-            result["imageDigest"]: result.get("action", {}).get("type")
-            for result in preview["previewResults"]
-        }
-        others = {
-            digest: action for digest, action in actions.items() if action != "EXPIRE"
-        }
-        if others:
-            raise ValueError(f"The preview has actions other than EXPIRE: {others}")
-        return set(actions)
+        expired = set()
+        for result in preview["previewResults"]:
+            digest, action = result["imageDigest"], result.get("action", {}).get("type")
+            if action != "EXPIRE":
+                raise ValueError(f"The preview's action for {digest} is {action}")
+            expired.add(digest)
+        return expired
 
     def pull_answers(self, reference: str) -> Tuple[int, str, List[str]]:
         """
