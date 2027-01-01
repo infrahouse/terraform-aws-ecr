@@ -15,4 +15,4 @@ permissions:
 
 jobs:
   workflow-references:
-    uses: infrahouse/workflows/.github/workflows/workflow-reference-check.yml@v1
+    uses: infrahouse/workflows/.github/workflows/workflow-reference-check.yml@sec-97-canary

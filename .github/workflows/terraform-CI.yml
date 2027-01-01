@@ -19,5 +19,5 @@ concurrency:
 
 jobs:
   terraform:
-    uses: infrahouse/workflows/.github/workflows/terraform-module-ci.yml@v1
+    uses: infrahouse/workflows/.github/workflows/terraform-module-ci.yml@sec-97-canary
     secrets: inherit
